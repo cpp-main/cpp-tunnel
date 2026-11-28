@@ -277,12 +277,12 @@ http://127.0.0.1:8080/
 配置了非空 `web_password` 时，浏览器会弹出 Basic Auth 登录框，用户名为 `web_username`（默认 `admin`）。
 
 - `/api/stats` 返回 JSON，页面每秒自动刷新；
-- Web 分为“正向代理”和“反向代理”两个独立区域；
+- Web 先按 client 分组，每个 client 内再按代理类型（正向 / 反向）与通道分组；client 在线但没有业务连接时仍会显示 client 信息；
 - client 组显示 client 连接 server 时的 IP 地址；
 - 正向连接行显示浏览器/本地应用访问 client 时的源地址；
 - 反向连接行显示用户连接 server 时的地址与端口；
 - 展示按 `client_id` 分组的可折叠列表，client 名称来自 server `clients[].name`；
-- client 组内再按通道分组，通道标题显示通道名、远端目标与 TCP/UDP 类型；
+- client 组内先按代理类型，再按通道分组，通道标题显示通道名、远端目标与 TCP/UDP 类型；
 - 通道下的连接行只显示：客户端地址、状态、上下行速率、上下行总量、时长；
 - 支持按上行/下行/总速率、上行/下行/总流量、时长排序，并可切换升序/降序；
 - 点击 client 或通道标题可收起/展开，刷新时保留状态；

@@ -243,12 +243,12 @@ cpp-tunnel-client.exe -c client.conf
 The server serves a dashboard on `http://127.0.0.1:8080/` by default. If `web_password` is non-empty, the browser prompts for Basic Auth using `web_username` (default `admin`).
 
 - `/api/stats` returns JSON; the page refreshes once per second.
-- The dashboard has separate “Forward proxy” and “Reverse proxy” sections.
+- The dashboard lists clients first, then groups each client by proxy type (Forward / Reverse), then by channel. An online client remains visible with zero active connections.
 - The client group shows the IP address the client uses to connect to the server.
 - Forward connection rows show the browser/application source address seen by the client.
 - Reverse connection rows show the address/port of the user connecting to the server.
 - Groups sessions by `client_id`; the displayed client name comes from server `clients[].name`.
-- Inside each client, sessions are grouped by channel. The channel header shows its remote target and TCP/UDP type.
+- Inside each client, sessions are grouped by proxy type, then by channel. The channel header shows its remote target and TCP/UDP type.
 - Connection rows show only: peer address, state, up/down rates, up/down totals and duration.
 - Sort connections by up/down/total rate, up/down/total bytes or duration, ascending or descending.
 - Click a client or channel row to collapse/expand it; state survives refreshes.

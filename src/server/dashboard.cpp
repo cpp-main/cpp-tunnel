@@ -30,7 +30,7 @@ details.client>summary{cursor:pointer;padding:12px 16px;display:flex;flex-wrap:w
 details.client>summary::-webkit-details-marker{display:none}
 details.client>summary::before{content:'▸';color:#6b7280;transition:transform .15s}
 details.client[open]>summary::before{transform:rotate(90deg)}
-details.channel{margin:0 16px 14px;border:1px solid #eef1f5;border-radius:9px;overflow:hidden}
+details.channel{margin:0 0 10px;border:1px solid #eef1f5;border-radius:9px;overflow:hidden}
 details.channel>summary{cursor:pointer;padding:9px 12px;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;list-style:none;background:#f9fafb;user-select:none}
 details.channel>summary::-webkit-details-marker{display:none}
 details.channel>summary::before{content:'▸';color:#6b7280;transition:transform .15s}
@@ -49,9 +49,9 @@ th{background:#f9fafb;color:#4b5563;font-weight:600;border-top:0}
 .muted{color:#9ca3af}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .est{color:#047857;font-weight:600}
-section.direction{margin-bottom:24px}
-section.direction>h2{font-size:17px;margin:0 0 12px;color:#111827}
-section.direction>h2 .meta{font-weight:400;font-size:13px;margin-left:8px}
+.direction-group{margin:0 16px 14px}
+.direction-group>h3{font-size:14px;margin:0 0 9px;color:#374151;font-weight:600}
+.direction-group>h3 .meta{font-weight:400;font-size:12px;margin-left:8px}
 </style>
 </head>
 <body>
@@ -134,31 +134,43 @@ sortDirEl.addEventListener('click', () => {
   renderGroups(lastRows);
 });
 
-function renderDirectional(rows, onlineIds, direction, title){
+function ensureClient(clients, row){
+  const key = row.client_id || row.peer || 'unknown';
+  let g = clients.get(key);
+  if (!g) {
+    g = {
+      id: key,
+      name: row.client_name || row.client_id || key,
+      client_ips: new Set(),
+      online: false,
+      sessions: [],
+      up_kb_s: 0, down_kb_s: 0, up_bytes: 0, down_bytes: 0
+    };
+    clients.set(key, g);
+  }
+  if (row.client_name)
+    g.name = row.client_name;
+  if (row.client_ip && row.client_ip.length)
+    g.client_ips.add(row.client_ip);
+  if (row.presence || row.state !== 'closed')
+    g.online = true;
+  return g;
+}
+
+function renderClients(rows){
   const clients = new Map();
-  let connectionCount = 0;
 
+  // 先用 presence 行建立在线 client，保证没有业务连接时也能展示
   for (const row of rows) {
-    if (row.presence || (row.direction || 'forward') !== direction)
-      continue;
+    if (row.presence)
+      ensureClient(clients, row);
+  }
 
-    const key = row.client_id || row.peer || 'unknown';
-    let g = clients.get(key);
-    if (!g) {
-      g = {
-        id: key,
-        name: row.client_name || row.client_id || key,
-        client_ips: new Set(),
-        online: onlineIds.has(key),
-        sessions: [],
-        up_kb_s: 0, down_kb_s: 0, up_bytes: 0, down_bytes: 0
-      };
-      clients.set(key, g);
-    }
-    if (row.client_ip && row.client_ip.length)
-      g.client_ips.add(row.client_ip);
-    if (row.state !== 'closed')
-      g.online = true;
+  // 再把业务连接挂到对应 client 上
+  for (const row of rows) {
+    if (row.presence)
+      continue;
+    const g = ensureClient(clients, row);
     g.up_kb_s += row.up_kb_s || 0;
     g.down_kb_s += row.down_kb_s || 0;
     g.up_bytes += row.up_bytes || 0;
@@ -168,61 +180,72 @@ function renderDirectional(rows, onlineIds, direction, title){
 
   const html = [];
   for (const g of Array.from(clients.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
-    const clientKey = 'C:' + direction + ':' + g.id;
+    const clientKey = 'C:' + g.id;
     const clientOpen = expanded[clientKey] !== false;
     const clientIps = Array.from(g.client_ips).map(esc).join(', ');
     const idPart = g.name !== g.id
         ? `<span class="client-id">${esc(g.id)}</span>` : '';
 
-    const channelMap = new Map();
-    for (const row of g.sessions) {
-      const channelName = row.channel || '-';
-      const channelKey = channelName + '|' + (row.remote || '-') + '|' + (row.proto || '-');
-      let ch = channelMap.get(channelKey);
-      if (!ch) {
-        ch = {
-          key: channelKey,
-          name: channelName,
-          remote: row.remote || '-',
-          proto: row.proto || '-',
-          sessions: []
-        };
-        channelMap.set(channelKey, ch);
+    const dirHtml = [];
+    for (const dir of ['forward', 'reverse']) {
+      const dirSessions = g.sessions.filter(x => (x.direction === 'reverse' ? 'reverse' : 'forward') === dir);
+      if (!dirSessions.length)
+        continue;
+
+      const channelMap = new Map();
+      for (const row of dirSessions) {
+        const channelName = row.channel || '-';
+        const channelKey = channelName + '|' + (row.remote || '-') + '|' + (row.proto || '-');
+        let ch = channelMap.get(channelKey);
+        if (!ch) {
+          ch = {
+            key: channelKey,
+            name: channelName,
+            remote: row.remote || '-',
+            proto: row.proto || '-',
+            sessions: []
+          };
+          channelMap.set(channelKey, ch);
+        }
+        ch.sessions.push(row);
       }
-      ch.sessions.push(row);
-    }
 
-    const channelHtml = [];
-    for (const ch of Array.from(channelMap.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
-      const chKey = 'H:' + direction + ':' + g.id + ':' + ch.key;
-      const chOpen = expanded[chKey] !== false;
-      connectionCount += ch.sessions.length;
-      const sessionRows = sortSessions(ch.sessions).map(x => `<tr>
-        <td>${esc(x.source||'-')}</td>
-        <td class="${x.state==='established'?'est':''}">${esc(x.state||'-')}</td>
-        <td class="num">${(x.up_kb_s||0).toFixed(1)}</td>
-        <td class="num">${(x.down_kb_s||0).toFixed(1)}</td>
-        <td class="num">${fmtBytes(x.up_bytes||0)}</td>
-        <td class="num">${fmtBytes(x.down_bytes||0)}</td>
-        <td class="num">${fmtDuration(x.duration_seconds||0)}</td>
-      </tr>`).join('');
+      const channelHtml = [];
+      for (const ch of Array.from(channelMap.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
+        const chKey = 'H:' + dir + ':' + g.id + ':' + ch.key;
+        const chOpen = expanded[chKey] !== false;
+        const sessionRows = sortSessions(ch.sessions).map(x => `<tr>
+          <td>${esc(x.source||'-')}</td>
+          <td class="${x.state==='established'?'est':''}">${esc(x.state||'-')}</td>
+          <td class="num">${(x.up_kb_s||0).toFixed(1)}</td>
+          <td class="num">${(x.down_kb_s||0).toFixed(1)}</td>
+          <td class="num">${fmtBytes(x.up_bytes||0)}</td>
+          <td class="num">${fmtBytes(x.down_bytes||0)}</td>
+          <td class="num">${fmtDuration(x.duration_seconds||0)}</td>
+        </tr>`).join('');
 
-      channelHtml.push(`<details class="channel" data-key="${esc(chKey)}" ${chOpen ? 'open' : ''}>
-        <summary>
-          <span class="channel-name">${esc(ch.name)}</span>
-          <span class="badge type">${esc(ch.proto)}</span>
-          <span class="meta">${esc(ch.remote)}</span>
-          <span class="meta">${ch.sessions.length} 个连接</span>
-        </summary>
-        <table>
-          <thead><tr>
-            <th>客户端地址</th><th>状态</th>
-            <th class="num">上行 KB/s</th><th class="num">下行 KB/s</th>
-            <th class="num">上行总量</th><th class="num">下行总量</th><th class="num">时长</th>
-          </tr></thead>
-          <tbody>${sessionRows || '<tr><td colspan="7" class="muted">暂无连接</td></tr>'}</tbody>
-        </table>
-      </details>`);
+        channelHtml.push(`<details class="channel" data-key="${esc(chKey)}" ${chOpen ? 'open' : ''}>
+          <summary>
+            <span class="channel-name">${esc(ch.name)}</span>
+            <span class="badge type">${esc(ch.proto)}</span>
+            <span class="meta">${esc(ch.remote)}</span>
+            <span class="meta">${ch.sessions.length} 个连接</span>
+          </summary>
+          <table>
+            <thead><tr>
+              <th>客户端地址</th><th>状态</th>
+              <th class="num">上行 KB/s</th><th class="num">下行 KB/s</th>
+              <th class="num">上行总量</th><th class="num">下行总量</th><th class="num">时长</th>
+            </tr></thead>
+            <tbody>${sessionRows || '<tr><td colspan="7" class="muted">暂无连接</td></tr>'}</tbody>
+          </table>
+        </details>`);
+      }
+
+      dirHtml.push(`<div class="direction-group">
+        <h3>${dir === 'reverse' ? '反向代理' : '正向代理'} <span class="meta">${channelMap.size} 个通道 / ${dirSessions.length} 个连接</span></h3>
+        ${channelHtml.join('')}
+      </div>`);
     }
 
     html.push(`<details class="client" data-key="${esc(clientKey)}" ${clientOpen ? 'open' : ''}>
@@ -233,14 +256,11 @@ function renderDirectional(rows, onlineIds, direction, title){
         <span class="meta">client IP: ${clientIps || '-'}</span>
         <span class="meta">↑ ${g.up_kb_s.toFixed(1)} KB/s · ↓ ${g.down_kb_s.toFixed(1)} KB/s · 累计 ↑ ${fmtBytes(g.up_bytes)} / ↓ ${fmtBytes(g.down_bytes)}</span>
       </summary>
-      ${channelHtml.length ? channelHtml.join('') : '<div class="muted" style="padding:0 16px 14px">暂无活动通道</div>'}
+      ${dirHtml.length ? dirHtml.join('') : '<div class="muted" style="padding:0 16px 14px">暂无连接</div>'}
     </details>`);
   }
 
-  return `<section class="direction">
-    <h2>${title} <span class="meta">${clients.size} 个客户端 / ${connectionCount} 个连接</span></h2>
-    ${html.length ? html.join('') : '<div class="muted">暂无连接</div>'}
-  </section>`;
+  return html.length ? html.join('') : '<div class="muted">暂无在线客户端</div>';
 }
 
 function renderGroups(rows){
@@ -249,15 +269,13 @@ function renderGroups(rows){
   let channelCount = 0;
 
   for (const row of rows) {
-    if (row.client_id)
+    if (row.client_id && (row.presence || row.state !== 'closed'))
       onlineIds.add(row.client_id);
     if (!row.presence)
       ++channelCount;
   }
 
-  groupsEl.innerHTML =
-      renderDirectional(rows, onlineIds, 'forward', '正向代理') +
-      renderDirectional(rows, onlineIds, 'reverse', '反向代理');
+  groupsEl.innerHTML = renderClients(rows);
   document.getElementById('online').textContent = onlineIds.size;
   document.getElementById('channels').textContent = channelCount;
 }
