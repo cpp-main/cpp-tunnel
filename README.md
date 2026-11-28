@@ -8,25 +8,25 @@
 
 ## About
 
-`cpp-tunnel` is an encrypted transport tunnel for [cpp-socks5](../cpp-socks5). It transparently maps a local TCP endpoint on the user's machine to a `cpp-socks5` instance running on a server:
+`cpp-tunnel` is an encrypted transport tunnel for [cpp-socks5](../cpp-socks5) and other TCP/UDP services. The client configures multiple local endpoints via `channels`; for each connection the server connects to the `remote` specified by the client:
 
 ```text
 browser / app
-      │ SOCKS5
+      │ TCP / UDP
       ▼
-cpp-tunnel-client (user machine, 127.0.0.1:1080)
+cpp-tunnel-client (user machine, channels[].local)
       │ ChaCha20-Poly1305 encrypted tunnel
       ▼
 cpp-tunnel-server (server, 0.0.0.0:8443)
-      │ raw SOCKS5 byte stream
+      │ channels[].remote
       ▼
-cpp-socks5 (server loopback, 127.0.0.1:1080)
+cpp-socks5 / other service (e.g. 127.0.0.1:1080)
       │
       ▼
 target site
 ```
 
-The client never parses SOCKS5. It encrypts the raw TCP byte stream and the server replays it to the local `cpp-socks5`. SOCKS5 authentication, CONNECT handling and DNS resolution therefore behave exactly as they do locally.
+For example, map local `127.0.0.1:1080` to the server's `cpp-socks5` at `127.0.0.1:1080`, and optionally add UDP channels or other TCP services. The client does not parse SOCKS5; it forwards raw byte streams and UDP datagrams.
 
 ## Features
 
@@ -35,8 +35,11 @@ The client never parses SOCKS5. It encrypts the raw TCP byte stream and the serv
 - One encrypted tunnel and one upstream TCP connection per local TCP connection.
 - Per-client independent keys via server `clients` + client `client_id` (protocol v2).
 - The same `client_id` may be used by multiple concurrent clients; sessions are independent.
-- Client listen endpoints are configured on the server and support multiple host:port entries.
-- Server Web dashboard: client_id, peer, SOCKS5 target, live up/down KB/s and totals.
+- The client opens a persistent presence connection at startup and reconnects every 3 seconds on failure, so idle clients still appear online.
+- Client `channels` define multiple TCP/UDP local endpoints and their remote targets.
+- TCP: one encrypted tunnel per local TCP connection.
+- UDP: one encrypted tunnel and server UDP socket per local UDP source endpoint.
+- Server Web dashboard grouped by client_id with collapsible client sections.
 - Backward-compatible shared-key mode (protocol v1) when `client_id` is omitted.
 - ChaCha20-Poly1305 AEAD with independent keys per direction.
 - Mutual HMAC-SHA256 authentication; the pre-shared key is never sent on the wire.
@@ -127,23 +130,16 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
   "tunnel-server": {
     "bind": "0.0.0.0:8443",
     "backlog": 20,
-    "target": "127.0.0.1:1080",
-    "key": "LEGACY_SHARED_KEY_OR_EMPTY",
+    "target": "",
+    "key": "LEGACY_V1_KEY_OR_EMPTY",
     "key_file": "",
     "clients": [
-      {
-        "id": "laptop",
-        "key": "LAPTOP_INDEPENDENT_KEY",
-        "binds": ["127.0.0.1:1080", "127.0.0.1:8081"]
-      },
-      {
-        "id": "phone",
-        "key_file": "/etc/cpp-tunnel/phone.key",
-        "binds": ["127.0.0.1:1080"]
-      }
+      {"id": "laptop", "name": "Laptop", "key": "LAPTOP_INDEPENDENT_KEY"},
+      {"id": "phone", "name": "Phone", "key_file": "/etc/cpp-tunnel/phone.key"}
     ],
-    "client_binds": ["127.0.0.1:1080"],
     "web_bind": "127.0.0.1:8080",
+    "web_username": "admin",
+    "web_password": "CHANGE_ME_WEB_PASSWORD",
     "timeout": 10
   }
 }
@@ -153,15 +149,17 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
 |---|---|
 | `bind` | Tunnel listen address (default `0.0.0.0:8443`) |
 | `backlog` | listen backlog |
-| `target` | Local `cpp-socks5` address (default `127.0.0.1:1080`) |
+| `target` | Legacy client fallback target; new clients send `channels[].remote`. Usually empty |
 | `key` | Legacy v1 shared key; empty disables v1 |
 | `key_file` | File containing the v1 key, whitespace stripped |
-| `clients` | v2 client list; each item has `id`, `key`/`key_file`, optional `binds` |
-| `binds` | Local listen endpoints pushed to this client; all are bound simultaneously |
-| `client_binds` | Default pushed listen endpoints when an entry omits `binds` |
+| `clients` | v2 client list; each item has `id`, optional `name`, and `key` or `key_file` |
 | `web_bind` | Web monitor endpoint (default `127.0.0.1:8080`); empty disables |
+| `web_username` | Web Basic Auth username (default `admin`) |
+| `web_password` | Web Basic Auth password; non-empty enables login, empty disables auth |
 | `timeout` | Handshake / connect timeout in seconds |
-| `dns` | Optional; used when `target` is a domain |
+| `dns` | Optional; used for legacy target or domain remote names |
+
+> Use `"tbox.network": 1` in the log levels to suppress tbox's harmless non-blocking `connect()` `EINPROGRESS` warning while keeping network errors.
 
 ### Client
 
@@ -173,20 +171,39 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
     "client_id": "laptop",
     "key": "KEY_FOR_THIS_CLIENT_ID",
     "key_file": "",
-    "timeout": 10
+    "timeout": 10,
+    "channels": [
+      {
+        "name": "socks5",
+        "proto": "tcp",
+        "local": "127.0.0.1:1080",
+        "remote": "127.0.0.1:1080"
+      },
+      {
+        "name": "dns",
+        "proto": "udp",
+        "local": "127.0.0.1:5353",
+        "remote": "8.8.8.8:53"
+      }
+    ]
   }
 }
 ```
 
 | Field | Description |
 |---|---|
-| `backlog` | listen backlog |
+| `backlog` | TCP listen backlog |
 | `server` | Tunnel server `host:port`; hostnames are resolved with DNS |
-| `client_id` | Empty uses v1 shared key; non-empty uses v2 and fetches server-provided listen endpoints |
+| `client_id` | Empty uses v1 shared key; non-empty uses v2 |
 | `key` / `key_file` | Pre-shared key for this client |
 | `timeout` | Handshake / connect timeout in seconds |
+| `channels` | Local endpoint list; at least one |
+| `channels[].name` | Channel name for logs/dashboard; auto-generated if omitted |
+| `channels[].proto` | `tcp` or `udp` |
+| `channels[].local` | Local client listen endpoint |
+| `channels[].remote` | Destination the server should connect to |
 | `dns` | Optional; used when `server` is a domain |
-| `bind` | Legacy v1 fallback only; for v2 the server `binds` are used |
+| `bind` | Legacy fallback for a single TCP channel when `channels` is absent |
 
 The Windows client accepts the same JSON file:
 
@@ -194,27 +211,36 @@ The Windows client accepts the same JSON file:
 cpp-tunnel-client.exe -c client.conf
 ```
 
-> The Windows client reads `bind`, `server`, `client_id`, `key`, `key_file` and `timeout` from the `tunnel-client` object. DNS and log sections are ignored; Windows uses the system resolver. In v2 mode, `bind` is a compatibility fallback.
+> The Windows client reads `server`, `client_id`, `key`, `key_file`, `timeout` and `channels` from the `tunnel-client` object. DNS and log sections are ignored; Windows uses the system resolver.
 
-### v1 / v2 compatibility
+### Compatibility and channel behavior
 
-- No `client_id`: v1 shared key; the server must have a non-empty `key`; the client uses its `bind` or `127.0.0.1:1080`.
+- No `client_id`: v1 shared key; the server must have a non-empty `key`.
 - With `client_id`: v2; the server must have a matching `clients` entry.
-- On v2 startup the client opens a control tunnel, fetches the server's `binds` list, then listens on every endpoint. Listen endpoints are not configured on the client.
-- Multiple clients may use the same `client_id` concurrently, on different machines.
+- Each data session sends an encrypted `Connect` request with channel name, proto and remote address; the server connects to that remote.
+- At startup the client opens a persistent presence connection (requires `client_id`), sends a heartbeat every 10 seconds, reconnects every 3 seconds on failure, and carries no business traffic.
+- The server marks a client offline after 30 seconds without a presence heartbeat, so half-open/abnormal disconnects do not leave stale online entries.
+- Multiple clients may use the same `client_id` concurrently; each configures its own local channels.
 - A server with both `key` and `clients` accepts old and new clients concurrently.
-- Clients can use completely different keys; removing one entry only revokes that client.
-- `client_id` is sent in clear text and is not a secret. Do not use sensitive data as an ID.
+- TCP: one encrypted tunnel per local TCP connection.
+- UDP: one encrypted tunnel and one server UDP socket per local UDP source address:port; replies are routed back to the exact source. Idle UDP flows are reclaimed after 60 seconds.
+- `proto` supports `tcp` and `udp`.
 
 ## Web monitor
 
-The server serves a dashboard on `http://127.0.0.1:8080/` by default:
+The server serves a dashboard on `http://127.0.0.1:8080/` by default. If `web_password` is non-empty, the browser prompts for Basic Auth using `web_username` (default `admin`).
 
 - `/api/stats` returns JSON; the page refreshes once per second.
-- Shows client_id, peer IP:port, SOCKS5 target, state, protocol version, live up/down KB/s, totals and duration.
-- Multiple clients sharing one client_id appear as separate rows, distinguishable by peer address.
-- Target addresses are extracted by passively inspecting SOCKS5 CONNECT requests; traffic is not modified.
-- The monitor has no authentication. Keep it on loopback or put it behind an authenticated proxy.
+- The client group shows the IP address the client uses to connect to the server.
+- Connection rows under a channel show the browser/local application source address as seen by the client.
+- Groups sessions by `client_id`; the displayed client name comes from server `clients[].name`.
+- Inside each client, sessions are grouped by channel. The channel header shows its remote target and TCP/UDP type.
+- Connection rows show only: peer address, state, up/down rates, up/down totals and duration.
+- Sort connections by up/down/total rate, up/down/total bytes or duration, ascending or descending.
+- Click a client or channel row to collapse/expand it; state survives refreshes.
+- A persistent presence connection keeps an idle client visible as online.
+- The remote target is `channels[].remote`; the tunnel only relays traffic and does not parse upper-layer protocols.
+- The monitor uses Basic Auth when `web_password` is set. Keep it on loopback or put it behind an HTTPS reverse proxy.
 
 ## Key generation
 
@@ -258,7 +284,7 @@ Configure `proxy_omega` (or any SOCKS5 proxy add-on) in the browser:
 - Use per-client keys via `clients` + `client_id`; revoke one device by removing or replacing its entry.
 - Use a high-entropy random key. Weak passphrases are vulnerable to offline guessing from handshake messages.
 - `client_id` is visible on the wire; do not put secrets in it.
-- Use loopback addresses for server-pushed client binds.
+- Use loopback addresses for `channels[].local`.
 - The Web monitor has no auth; keep it on loopback or protect it with a reverse proxy.
 - The protocol has no forward secrecy: if the PSK leaks, recorded traffic may be decryptable. Add ephemeral ECDH if forward secrecy is required.
 - There is no traffic padding; connection timing and approximate sizes remain observable.
@@ -272,25 +298,27 @@ cd src
 make test
 ```
 
-They cover SHA-256/HMAC/HKDF RFC vectors, ChaCha20-Poly1305 RFC 8439 vectors and tamper detection, v1 and v2 handshake/auth/key agreement, cross-version rejection, wrong client ID rejection, control-config/multi-bind encoding, and multi-record sequencing.
+They cover SHA-256/HMAC/HKDF RFC vectors, ChaCha20-Poly1305 RFC 8439 vectors and tamper detection, v1 and v2 handshake/auth/key agreement, cross-version rejection, wrong client ID rejection, Connect request encoding for TCP/UDP, and multi-record sequencing.
 
 Manual end-to-end test:
 
 ```bash
 # 1. cpp-socks5 on 127.0.0.1:1080
-# 2. cpp-tunnel-server, target=127.0.0.1:1080
-# 3. cpp-tunnel-client, server=<tunnel-host>:8443
+# 2. cpp-tunnel-server with clients
+# 3. cpp-tunnel-client with a channel:
+#    tcp local=127.0.0.1:1080 remote=127.0.0.1:1080
 curl --socks5 127.0.0.1:1080 http://example.com/
 ```
 
 ## Limitations
 
-- TCP CONNECT only; no UDP ASSOCIATE/BIND (same as cpp-socks5 today).
-- One handshake per local connection; no multiplexing.
+- TCP supports full byte streams; UDP is mapped per local source endpoint and idle flows expire after 60 seconds.
+- UDP multicast/scoped advanced semantics are not forwarded.
+- One handshake per TCP connection or UDP source; no multiplexing.
 - No TCP half-close.
 - Multiple clients may share a `client_id`, but there are no per-client connection/bandwidth quotas.
-- The Web monitor has no authentication; it binds loopback by default.
-- Some cpp-socks5 versions close a session before draining their send queue when the target closes first, which can truncate very large responses. This is an upstream close-policy issue; cpp-tunnel itself passed a 5 concurrent × 5 MiB bidirectional loopback test.
+- The Web monitor uses Basic Auth over plain HTTP; it binds loopback by default. Use an HTTPS reverse proxy for remote access.
+- Some cpp-socks5 versions close a session before draining their send queue when the target closes first, which can truncate very large responses. This is an upstream close-policy issue.
 
 ## License
 

@@ -30,6 +30,7 @@ Session::Session(main::Context &ctx, Parent &parent,
   , client_conn_(client_conn)
   , timeout_timer_(ctx.loop()->newTimerEvent())
   , close_timer_(ctx.loop()->newTimerEvent())
+  , presence_timer_(ctx.loop()->newTimerEvent())
   , decoder_(recv_cipher_)
 {
     client_conn_->setDisconnectedCallback(std::bind(&Session::onClientDisconnected, this));
@@ -44,15 +45,21 @@ Session::Session(main::Context &ctx, Parent &parent,
         std::chrono::seconds(kCloseFlushTimeoutSeconds),
         event::Event::Mode::kOneshot);
     close_timer_->setCallback(std::bind(&Session::onCloseFlushTimeout, this));
+
+    presence_timer_->initialize(
+        std::chrono::seconds(30), event::Event::Mode::kOneshot);
+    presence_timer_->setCallback(std::bind(&Session::onPresenceTimeout, this));
 }
 
 Session::~Session()
 {
     CHECK_DELETE_RESET_OBJ(target_ctor_);
     CHECK_DELETE_RESET_OBJ(target_conn_);
+    CHECK_DELETE_RESET_OBJ(udp_socket_);
     CHECK_DELETE_RESET_OBJ(client_conn_);
     CHECK_DELETE_RESET_OBJ(timeout_timer_);
     CHECK_DELETE_RESET_OBJ(close_timer_);
+    CHECK_DELETE_RESET_OBJ(presence_timer_);
 }
 
 void Session::start()
@@ -75,6 +82,7 @@ void Session::stop()
 
     timeout_timer_->disable();
     close_timer_->disable();
+    presence_timer_->disable();
 
     if (dns_token_) {
         parent_.dns().cancel(dns_token_);
@@ -199,6 +207,11 @@ void Session::onClientReceived(network::Buffer &buff)
         return;
     }
 
+    if (presence_) {
+        processPresenceRecords(buff);
+        return;
+    }
+
     if (closing_) {
         buff.hasReadAll();
         return;
@@ -273,10 +286,19 @@ void Session::processFinished(const uint8_t *data, size_t size,
         return;
     }
 
-    startResolveOrConnect();
-
-    if (state_ == State::kTerm)
+    if (handshake_.IsPresence()) {
+        presence_ = true;
+        state_ = State::kPresence;
+        timeout_timer_->disable();
+        resetPresenceTimer();
+        LogInfo("[%u] client online: id=%s, peer=%s", token_.id(),
+                handshake_.ClientId().c_str(),
+                client_conn_->peerAddr().toString().c_str());
         return;
+    }
+
+    state_ = State::kWaitConnect;
+    timeout_timer_->enable();
 
     if (!remaining.empty()) {
         size_t offset = 0;
@@ -308,32 +330,56 @@ bool Session::setupCiphers()
     return ok;
 }
 
-void Session::startResolveOrConnect()
+void Session::startResolveOrConnect(const std::string &host, uint16_t port)
 {
     if (state_ == State::kTerm)
         return;
 
-    if (parent_.config().target_is_ip) {
-        target_ip_vec_.assign(1, parent_.config().target_ip);
+    if (host.empty() || port == 0) {
+        LogNotice("[%u] invalid remote target", token_.id());
+        endSession();
+        return;
+    }
+
+    target_host_ = host;
+    target_port_ = port;
+    target_is_ip_ = network::IPAddress::FromString(host, target_ip_);
+    remote_target_ = host + ":" + std::to_string(port);
+
+    if (target_is_ip_) {
+        target_ip_vec_.assign(1, target_ip_);
         target_ip_index_ = 0;
         startConnect(target_ip_vec_[0]);
         return;
     }
 
-    LogDbg("[%u] resolving target: %s", token_.id(),
-           parent_.config().target_host.c_str());
+    LogDbg("[%u] resolving target: %s", token_.id(), target_host_.c_str());
 
     state_ = State::kResolvingTarget;
     timeout_timer_->enable();
 
     dns_token_ = parent_.dns().query(
-        parent_.config().target_host,
+        target_host_,
         std::bind(&Session::onDnsResult, this, _1, _2));
 
     if (!dns_token_) {
         LogNotice("[%u] dns query fail", token_.id());
         endSession();
     }
+}
+
+void Session::startLegacyTarget()
+{
+    const auto &cfg = parent_.config();
+    if (cfg.target_host.empty() || cfg.target_port == 0) {
+        LogNotice("[%u] no remote target supplied and no legacy target", token_.id());
+        endSession();
+        return;
+    }
+
+    LogDbg("[%u] using server legacy target: %s:%u", token_.id(),
+           cfg.target_host.c_str(), static_cast<unsigned int>(cfg.target_port));
+    startResolveOrConnect(cfg.target_host, cfg.target_port);
 }
 
 void Session::onDnsResult(const dns::Result &result, dns::Dns::Source source)
@@ -367,11 +413,16 @@ void Session::startConnect(const network::IPAddress &ip)
     if (state_ == State::kTerm)
         return;
 
+    if (is_udp_) {
+        startUdpTarget(ip);
+        return;
+    }
+
     LogDbg("[%u] connecting target %s:%u", token_.id(),
-           ip.toString().c_str(), static_cast<unsigned int>(parent_.config().target_port));
+           ip.toString().c_str(), static_cast<unsigned int>(target_port_));
 
     target_ctor_ = new network::TcpRawConnector(ctx_.loop());
-    target_ctor_->initialize(network::SockAddr(ip, parent_.config().target_port));
+    target_ctor_->initialize(network::SockAddr(ip, target_port_));
     target_ctor_->setConnectedCallback(std::bind(&Session::onTargetConnected, this, _1));
     target_ctor_->setConnectFailCallback(std::bind(&Session::onTargetConnectFail, this));
     target_ctor_->setTryTimes(1);
@@ -383,6 +434,41 @@ void Session::startConnect(const network::IPAddress &ip)
         LogNotice("[%u] start target connector fail", token_.id());
         endSession();
     }
+}
+
+void Session::startUdpTarget(const network::IPAddress &ip)
+{
+    LogDbg("[%u] connecting udp target %s:%u", token_.id(),
+           ip.toString().c_str(), static_cast<unsigned int>(target_port_));
+
+    udp_socket_ = new network::UdpSocket(ctx_.loop());
+    udp_socket_->setReadBufferSize(65536);
+    udp_socket_->setRecvCallback(
+        std::bind(&Session::onUdpReceived, this, _1, _2, _3));
+
+    if (!udp_socket_->connect(network::SockAddr(ip, target_port_)) ||
+        !udp_socket_->enable()) {
+        LogNotice("[%u] create udp target socket fail", token_.id());
+        endSession();
+        return;
+    }
+
+    timeout_timer_->disable();
+    state_ = State::kEstablished;
+    LogDbg("[%u] udp target ready", token_.id());
+    flushPendingTarget();
+}
+
+void Session::onUdpReceived(const void *data, size_t size,
+                            const network::SockAddr &from)
+{
+    (void)from;
+
+    if (state_ != State::kEstablished || closing_ || size == 0)
+        return;
+
+    total_down_bytes_ += size;
+    sendPlainToClient(kRecordData, static_cast<const uint8_t*>(data), size);
 }
 
 void Session::onTargetConnected(network::TcpConnection *target_conn)
@@ -438,7 +524,6 @@ void Session::onTargetReceived(network::Buffer &buff)
     }
 
     if (state_ == State::kEstablished && !closing_) {
-        socks5_inspector_.FeedServerToClient(buff.readableBegin(), buff.readableSize());
         total_down_bytes_ += buff.readableSize();
         sendPlainToClient(kRecordData,
                           static_cast<const uint8_t*>(buff.readableBegin()),
@@ -462,26 +547,92 @@ void Session::processRecords()
             return;
         }
 
+        if (state_ == State::kWaitConnect) {
+            if (record.type == kRecordConnect) {
+                ConnectRequest request;
+                if (!DecodeConnectRequest(record.payload.data(), record.payload.size(),
+                                          request) ||
+                    (request.proto != "tcp" && request.proto != "udp")) {
+                    LogNotice("[%u] invalid connect request", token_.id());
+                    endSession();
+                    return;
+                }
+
+                channel_name_ = request.channel_name;
+                source_addr_ = request.source;
+                proto_ = request.proto;
+                is_udp_ = (proto_ == "udp");
+                LogDbg("[%u] connect request: channel=%s, proto=%s, remote=%s:%u",
+                       token_.id(), channel_name_.c_str(), proto_.c_str(),
+                       request.host.c_str(), static_cast<unsigned int>(request.port));
+
+                startResolveOrConnect(request.host, request.port);
+                if (state_ == State::kTerm)
+                    return;
+                continue;
+            }
+
+            if (record.type == kRecordData) {
+                startLegacyTarget();
+                if (state_ == State::kTerm)
+                    return;
+                //! 继续走下面的数据处理，将数据放入连接建立前的待发送缓存。
+            } else if (record.type == kRecordClose) {
+                LogDbg("[%u] peer closed tunnel", token_.id());
+                endSession();
+                return;
+            } else {
+                LogNotice("[%u] expected connect request, got record: %u",
+                          token_.id(), record.type);
+                endSession();
+                return;
+            }
+        }
+
+        if (record.type == kRecordConnect) {
+            LogNotice("[%u] duplicate connect request", token_.id());
+            endSession();
+            return;
+        }
+
         if (record.type == kRecordData) {
-            socks5_inspector_.FeedClientToServer(record.payload.data(), record.payload.size());
             total_up_bytes_ += record.payload.size();
 
             if (state_ == State::kEstablished) {
-                if (!record.payload.empty() &&
-                    !target_conn_->send(record.payload.data(), record.payload.size())) {
+                if (is_udp_) {
+                    if (!record.payload.empty() &&
+                        udp_socket_->send(record.payload.data(), record.payload.size()) < 0) {
+                        LogNotice("[%u] send udp datagram fail", token_.id());
+                        endSession();
+                        return;
+                    }
+                } else if (!record.payload.empty() &&
+                           !target_conn_->send(record.payload.data(), record.payload.size())) {
                     LogNotice("[%u] send to target fail", token_.id());
                     endSession();
                     return;
                 }
             } else if (state_ == State::kResolvingTarget ||
                        state_ == State::kConnectingTarget) {
-                if (pending_target_.size() + record.payload.size() > kMaxPendingTarget) {
-                    LogNotice("[%u] pending target data overflow", token_.id());
-                    endSession();
-                    return;
+                if (is_udp_) {
+                    size_t pending_size = 0;
+                    for (const auto &item : pending_udp_datagrams_)
+                        pending_size += item.size();
+                    if (pending_size + record.payload.size() > kMaxPendingTarget) {
+                        LogNotice("[%u] pending udp data overflow", token_.id());
+                        endSession();
+                        return;
+                    }
+                    pending_udp_datagrams_.push_back(record.payload);
+                } else {
+                    if (pending_target_.size() + record.payload.size() > kMaxPendingTarget) {
+                        LogNotice("[%u] pending target data overflow", token_.id());
+                        endSession();
+                        return;
+                    }
+                    pending_target_.insert(pending_target_.end(),
+                                           record.payload.begin(), record.payload.end());
                 }
-                pending_target_.insert(pending_target_.end(),
-                                       record.payload.begin(), record.payload.end());
             } else {
                 LogNotice("[%u] data record in invalid state", token_.id());
                 endSession();
@@ -524,6 +675,24 @@ void Session::sendPlainToClient(uint8_t type, const uint8_t *data, size_t size)
 
 void Session::flushPendingTarget()
 {
+    if (is_udp_) {
+        if (udp_socket_ == nullptr) {
+            endSession();
+            return;
+        }
+
+        for (const auto &datagram : pending_udp_datagrams_) {
+            if (!datagram.empty() &&
+                udp_socket_->send(datagram.data(), datagram.size()) < 0) {
+                LogNotice("[%u] flush pending udp datagram fail", token_.id());
+                endSession();
+                return;
+            }
+        }
+        pending_udp_datagrams_.clear();
+        return;
+    }
+
     if (pending_target_.empty())
         return;
 
@@ -595,12 +764,24 @@ void Session::UpdateRates()
 void Session::FillStats(SessionStats &stats) const
 {
     stats.client_id = handshake_.ClientId();
+    stats.client_name = parent_.config().FindClientName(stats.client_id);
+    stats.channel = presence_ ? "-" : channel_name_;
     stats.peer = (client_conn_ != nullptr)
                      ? client_conn_->peerAddr().toString() : std::string();
-    stats.target = socks5_inspector_.HasTarget()
-                       ? socks5_inspector_.Target() : std::string("-");
+    stats.client_ip.clear();
+    if (client_conn_ != nullptr) {
+        network::IPAddress ip;
+        uint16_t port = 0;
+        if (client_conn_->peerAddr().get(ip, port))
+            stats.client_ip = ip.toString();
+    }
+    stats.source = presence_ ? "-" : (source_addr_.empty() ? "-" : source_addr_);
+    stats.remote = presence_ ? "-"
+                             : (remote_target_.empty() ? "-" : remote_target_);
+    stats.proto = presence_ ? "-" : proto_;
     stats.protocol_version = handshake_.Version();
     stats.control = handshake_.IsControl();
+    stats.presence = presence_;
     stats.up_bytes = total_up_bytes_;
     stats.down_bytes = total_down_bytes_;
     stats.up_kb_s = up_kb_s_;
@@ -614,6 +795,9 @@ void Session::FillStats(SessionStats &stats) const
         case State::kWaitClientFinished:
             stats.state = "handshake";
             break;
+        case State::kWaitConnect:
+            stats.state = "wait-connect";
+            break;
         case State::kResolvingTarget:
             stats.state = "resolving";
             break;
@@ -623,10 +807,70 @@ void Session::FillStats(SessionStats &stats) const
         case State::kEstablished:
             stats.state = "established";
             break;
+        case State::kPresence:
+            stats.state = "online";
+            break;
         case State::kTerm:
             stats.state = "closed";
             break;
     }
+}
+
+void Session::processPresenceRecords(network::Buffer &buff)
+{
+    const auto *data = static_cast<const uint8_t*>(buff.readableBegin());
+    const size_t total = buff.readableSize();
+    size_t offset = 0;
+
+    while (offset < total && state_ != State::kTerm) {
+        const size_t chunk = std::min(kDecodeChunkSize, total - offset);
+        if (!decoder_.Feed(data + offset, chunk)) {
+            endSession();
+            return;
+        }
+
+        for (;;) {
+            Record record;
+            const auto result = decoder_.Next(record);
+            if (result == RecordDecoder::Result::kNeedMore)
+                break;
+            if (result == RecordDecoder::Result::kError) {
+                endSession();
+                return;
+            }
+
+            if (record.type == kRecordPing || record.type == kRecordPong) {
+                resetPresenceTimer();
+            } else if (record.type == kRecordClose) {
+                endSession();
+                return;
+            } else {
+                LogNotice("[%u] unexpected presence record: %u",
+                          token_.id(), record.type);
+                endSession();
+                return;
+            }
+        }
+
+        offset += chunk;
+    }
+
+    buff.hasReadAll();
+}
+
+void Session::resetPresenceTimer()
+{
+    presence_timer_->disable();
+    presence_timer_->enable();
+}
+
+void Session::onPresenceTimeout()
+{
+    if (state_ == State::kTerm || !presence_)
+        return;
+    LogNotice("[%u] presence heartbeat timeout: %s", token_.id(),
+              handshake_.ClientId().c_str());
+    endSession();
 }
 
 void Session::onClientDisconnected()

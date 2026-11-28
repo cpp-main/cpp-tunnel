@@ -22,7 +22,8 @@ constexpr size_t kMaxClientIdSize = 64;
 //! v2 ClientHello flags。
 constexpr uint8_t kClientFlagData = 0x00;
 constexpr uint8_t kClientFlagControl = 0x01;   //!< 仅获取客户端配置，不连接 target
-constexpr uint8_t kClientFlagMask = 0x01;
+constexpr uint8_t kClientFlagPresence = 0x02;  //!< 常驻在线连接，不承载业务
+constexpr uint8_t kClientFlagMask = 0x03;
 
 //! v1 ClientHello 固定 22 字节。
 constexpr size_t kClientHelloV1Size = 4 + 1 + 1 + kHandshakeNonceSize;
@@ -38,6 +39,26 @@ constexpr uint8_t kMsgClientFinished = 3;
 constexpr uint8_t kRecordData  = 0x01;
 constexpr uint8_t kRecordClose = 0x02;
 constexpr uint8_t kRecordConfig = 0x03;
+constexpr uint8_t kRecordConnect = 0x04;
+constexpr uint8_t kRecordPing = 0x05;
+constexpr uint8_t kRecordPong = 0x06;
+
+constexpr size_t kMaxChannelNameSize = 64;
+constexpr size_t kMaxConnectHostSize = 255;
+constexpr size_t kMaxConnectProtoSize = 16;
+constexpr size_t kMaxConnectSourceSize = 64;
+
+struct ConnectRequest {
+    std::string channel_name;
+    std::string proto;
+    std::string host;
+    uint16_t port = 0;
+    std::string source;   //!< 浏览器/本地应用访问 client 的地址，如 127.0.0.1:54321
+};
+
+//! 数据会话在握手后发送，告知 server 本次要连接的目标。
+bool EncodeConnectRequest(const ConnectRequest &request, std::vector<uint8_t> &payload);
+bool DecodeConnectRequest(const uint8_t *data, size_t size, ConnectRequest &request);
 
 constexpr size_t kMaxClientBindEndpoints = 16;
 struct ClientBindEndpoint {
@@ -56,7 +77,7 @@ bool DecodeClientBindConfig(const uint8_t *data, size_t size,
 
 constexpr size_t kRecordHeaderSize = 4;
 constexpr size_t kRecordTagSize = 16;
-constexpr size_t kMaxRecordPayload = 16 * 1024;
+constexpr size_t kMaxRecordPayload = 65535;   //!< 支持最大 UDP 数据报
 constexpr size_t kMaxRecordPlain = 1 + kMaxRecordPayload;
 constexpr size_t kMaxRecordWire = kRecordHeaderSize + kMaxRecordPlain + kRecordTagSize;
 
@@ -105,6 +126,7 @@ class TunnelHandshake {
     uint8_t Version() const { return version_; }
     uint8_t Flags() const { return flags_; }
     bool IsControl() const { return (flags_ & kClientFlagControl) != 0; }
+    bool IsPresence() const { return (flags_ & kClientFlagPresence) != 0; }
     const std::string& ClientId() const { return client_id_; }
 
     //! 服务端在 ClientHello 尚未完整时用于判断版本、总长度、flags 与 client_id。

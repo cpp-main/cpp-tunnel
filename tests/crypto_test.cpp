@@ -299,6 +299,24 @@ void TestV2HandshakeAndRecords()
     Check(!data_server.ParseClientHello(control_hello.data(), control_hello.size()),
           "data server rejects control hello");
 
+    TunnelHandshake presence_client(psk, client_id, kClientFlagPresence);
+    std::vector<uint8_t> presence_hello;
+    Check(presence_client.BuildClientHello(presence_hello), "presence hello builds");
+    Check(TunnelHandshake::GetClientHelloInfo(
+              presence_hello.data(), presence_hello.size(),
+              version, flags, packet_size, parsed_id) ==
+          TunnelHandshake::HelloInfoResult::kOk &&
+          flags == kClientFlagPresence, "presence hello flags");
+    TunnelHandshake presence_server;
+    Check(presence_server.Init(psk, parsed_id, flags) &&
+          presence_server.ParseClientHello(presence_hello.data(),
+                                           presence_hello.size()) &&
+          presence_server.IsPresence(), "presence server accepts hello");
+    TunnelHandshake invalid_flags;
+    Check(!invalid_flags.Init(psk, client_id,
+                              kClientFlagControl | kClientFlagPresence),
+          "control+presence flags rejected");
+
     std::vector<ClientBindEndpoint> binds;
     binds.push_back(ClientBindEndpoint{"127.0.0.1", 1080});
     binds.push_back(ClientBindEndpoint{"127.0.0.1", 1081});
@@ -316,6 +334,37 @@ void TestV2HandshakeAndRecords()
     Check(!DecodeClientBindConfig(config_payload.data(), config_payload.size(),
                                   parsed_binds),
           "reject malformed bind config");
+
+    ConnectRequest connect;
+    connect.channel_name = "socks5";
+    connect.proto = "tcp";
+    connect.host = "127.0.0.1";
+    connect.port = 1080;
+    connect.source = "127.0.0.1:54321";
+    std::vector<uint8_t> connect_payload;
+    Check(EncodeConnectRequest(connect, connect_payload), "encode connect tcp");
+    ConnectRequest parsed_connect;
+    Check(DecodeConnectRequest(connect_payload.data(), connect_payload.size(),
+                               parsed_connect) &&
+          parsed_connect.channel_name == "socks5" &&
+          parsed_connect.proto == "tcp" &&
+          parsed_connect.host == "127.0.0.1" &&
+          parsed_connect.port == 1080 &&
+          parsed_connect.source == "127.0.0.1:54321", "decode connect tcp");
+
+    connect.proto = "udp";
+    connect.host = "8.8.8.8";
+    connect.port = 53;
+    Check(EncodeConnectRequest(connect, connect_payload) &&
+          DecodeConnectRequest(connect_payload.data(), connect_payload.size(),
+                               parsed_connect) &&
+          parsed_connect.proto == "udp" && parsed_connect.port == 53,
+          "connect udp roundtrip");
+
+    connect_payload.push_back(0);
+    Check(!DecodeConnectRequest(connect_payload.data(), connect_payload.size(),
+                                parsed_connect),
+          "reject malformed connect request");
 }
 
 }

@@ -22,27 +22,30 @@ using namespace std::placeholders;
 using namespace tbox;
 
 Session::Session(main::Context &ctx, Parent &parent,
-                 Token token, network::TcpConnection *local_conn)
+                 Token token, network::TcpConnection *local_conn,
+                 const std::string &channel_name, const std::string &proto,
+                 const std::string &remote_host, uint16_t remote_port)
   : ctx_(ctx)
   , parent_(parent)
   , token_(token)
   , local_conn_(local_conn)
   , timeout_timer_(ctx.loop()->newTimerEvent())
   , close_timer_(ctx.loop()->newTimerEvent())
+  , channel_name_(channel_name)
+  , remote_proto_(proto)
+  , remote_host_(remote_host)
+  , remote_port_(remote_port)
+  , has_remote_target_(!remote_host.empty() && remote_port != 0)
   , handshake_(parent.config().key, parent.config().client_id)
   , decoder_(recv_cipher_)
 {
     local_conn_->setDisconnectedCallback(std::bind(&Session::onLocalDisconnected, this));
     local_conn_->setReceiveCallback(std::bind(&Session::onLocalReceived, this, _1), 0);
 
-    timeout_timer_->initialize(
-        std::chrono::seconds(parent.config().timeout_seconds),
-        event::Event::Mode::kOneshot);
+    timeout_timer_->initialize(std::chrono::seconds(parent.config().timeout_seconds), event::Event::Mode::kOneshot);
     timeout_timer_->setCallback(std::bind(&Session::onTimeout, this));
 
-    close_timer_->initialize(
-        std::chrono::seconds(kCloseFlushTimeoutSeconds),
-        event::Event::Mode::kOneshot);
+    close_timer_->initialize(std::chrono::seconds(kCloseFlushTimeoutSeconds), event::Event::Mode::kOneshot);
     close_timer_->setCallback(std::bind(&Session::onCloseFlushTimeout, this));
 }
 
@@ -131,9 +134,8 @@ void Session::startResolveOrConnect()
     state_ = State::kResolvingServer;
     timeout_timer_->enable();
 
-    dns_token_ = parent_.dns().query(
-        parent_.config().server_host,
-        std::bind(&Session::onDnsResult, this, _1, _2));
+    dns_token_ = parent_.dns().query(parent_.config().server_host,
+                                     std::bind(&Session::onDnsResult, this, _1, _2));
 
     if (!dns_token_) {
         LogNotice("[%u] dns query fail", token_.id());
@@ -317,7 +319,42 @@ void Session::processHandshake()
     state_ = State::kEstablished;
     LogDbg("[%u] tunnel established", token_.id());
 
+    if (has_remote_target_ && !sendConnectRequest()) {
+        LogNotice("[%u] send connect request fail", token_.id());
+        endSession();
+        return;
+    }
+
     flushPendingPlain();
+}
+
+bool Session::sendConnectRequest()
+{
+    ConnectRequest request;
+    request.channel_name = channel_name_;
+    request.proto = remote_proto_.empty() ? "tcp" : remote_proto_;
+    request.host = remote_host_;
+    request.port = remote_port_;
+    if (local_conn_ != nullptr)
+        request.source = local_conn_->peerAddr().toString();
+
+    std::vector<uint8_t> payload;
+    if (!EncodeConnectRequest(request, payload)) {
+        LogErr("[%u] encode connect request fail", token_.id());
+        return false;
+    }
+
+    std::vector<uint8_t> wire;
+    if (!send_cipher_.Seal(kRecordConnect, payload.data(), payload.size(), wire) ||
+        tunnel_conn_ == nullptr ||
+        !tunnel_conn_->send(wire.data(), wire.size())) {
+        return false;
+    }
+
+    LogDbg("[%u] connect request: channel=%s, remote=%s:%u", token_.id(),
+           channel_name_.c_str(), remote_host_.c_str(),
+           static_cast<unsigned int>(remote_port_));
+    return true;
 }
 
 bool Session::setupCiphers()

@@ -1,10 +1,13 @@
 #include "module.h"
 
+#include "dashboard.h"
+
 #include <chrono>
 
 #include <tbox/base/defines.h>
 #include <tbox/base/json.hpp>
 #include <tbox/base/log.h>
+#include <tbox/http/common.h>
 #include <tbox/http/server/server.h>
 #include <tbox/network/ip_address.h>
 #include <tbox/network/sockaddr.h>
@@ -18,90 +21,40 @@ namespace server {
 
 namespace {
 
-const char kDashboardHtml[] = R"HTML(<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>cpp-tunnel monitor</title>
-<style>
-body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#f5f7fb;color:#1f2937}
-header{background:#111827;color:#fff;padding:16px 24px}
-header h1{margin:0;font-size:20px}
-main{padding:20px 24px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:18px}
-.card{background:#fff;border-radius:10px;padding:14px 16px;box-shadow:0 1px 3px #0001}
-.card .label{color:#6b7280;font-size:13px}
-.card .value{font-size:24px;font-weight:650;margin-top:4px}
-table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 1px 3px #0001}
-th,td{padding:10px 12px;border-bottom:1px solid #eef1f5;text-align:left;font-size:14px;white-space:nowrap}
-th{background:#f9fafb;color:#4b5563;font-weight:600}
-tr:last-child td{border-bottom:0}
-.muted{color:#9ca3af}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.est{color:#047857;font-weight:600}
-</style>
-</head>
-<body>
-<header><h1>cpp-tunnel monitor</h1></header>
-<main>
-<div class="cards">
-<div class="card"><div class="label">活动连接</div><div class="value" id="active">-</div></div>
-<div class="card"><div class="label">总上行速度</div><div class="value" id="upspeed">-</div></div>
-<div class="card"><div class="label">总下行速度</div><div class="value" id="downspeed">-</div></div>
-<div class="card"><div class="label">累计上行</div><div class="value" id="uptotal">-</div></div>
-<div class="card"><div class="label">累计下行</div><div class="value" id="downtotal">-</div></div>
-</div>
-<table>
-<thead><tr>
-<th>client_id</th><th>客户端地址</th><th>目标地址</th><th>状态</th><th>协议</th>
-<th class="num">上行 KB/s</th><th class="num">下行 KB/s</th>
-<th class="num">上行总量</th><th class="num">下行总量</th><th class="num">时长</th>
-</tr></thead>
-<tbody id="rows"><tr><td colspan="10" class="muted">loading...</td></tr></tbody>
-</table>
-</main>
-<script>
-function fmtBytes(n){
-  if(n < 1024) return n + ' B';
-  const u=['KB','MB','GB','TB']; let v=n/1024, i=0;
-  while(v>=1024 && i<u.length-1){v/=1024;i++;}
-  return v.toFixed(v>=100?0:1)+' '+u[i];
+
+std::string Base64Encode(const std::string &text)
+{
+    static const char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string out;
+    out.reserve((text.size() + 2) / 3 * 4);
+
+    size_t i = 0;
+    while (i + 2 < text.size()) {
+        const uint32_t value =
+            (static_cast<uint32_t>(static_cast<uint8_t>(text[i])) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(text[i + 1])) << 8) |
+            static_cast<uint32_t>(static_cast<uint8_t>(text[i + 2]));
+        out.push_back(kTable[(value >> 18) & 0x3f]);
+        out.push_back(kTable[(value >> 12) & 0x3f]);
+        out.push_back(kTable[(value >> 6) & 0x3f]);
+        out.push_back(kTable[value & 0x3f]);
+        i += 3;
+    }
+
+    if (i < text.size()) {
+        uint32_t value = static_cast<uint32_t>(static_cast<uint8_t>(text[i])) << 16;
+        if (i + 1 < text.size())
+            value |= static_cast<uint32_t>(static_cast<uint8_t>(text[i + 1])) << 8;
+        out.push_back(kTable[(value >> 18) & 0x3f]);
+        out.push_back(kTable[(value >> 12) & 0x3f]);
+        out.push_back(i + 1 < text.size() ? kTable[(value >> 6) & 0x3f] : '=');
+        out.push_back('=');
+    }
+
+    return out;
 }
-function fmtDuration(s){
-  s=Math.floor(s); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), r=s%60;
-  if(h) return h+'h '+m+'m'; if(m) return m+'m '+r+'s'; return r+'s';
-}
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-async function refresh(){
-  try{
-    const r=await fetch('/api/stats',{cache:'no-store'});
-    const d=await r.json();
-    const s=d.summary||{}, rows=d.sessions||[];
-    document.getElementById('active').textContent=s.active_sessions||0;
-    document.getElementById('upspeed').textContent=(s.up_kb_s||0).toFixed(1)+' KB/s';
-    document.getElementById('downspeed').textContent=(s.down_kb_s||0).toFixed(1)+' KB/s';
-    document.getElementById('uptotal').textContent=fmtBytes(s.up_bytes||0);
-    document.getElementById('downtotal').textContent=fmtBytes(s.down_bytes||0);
-    if(!rows.length){document.getElementById('rows').innerHTML='<tr><td colspan="10" class="muted">暂无连接</td></tr>';return;}
-    document.getElementById('rows').innerHTML=rows.map(x=>`<tr>
-      <td>${esc(x.client_id||'-')}</td><td>${esc(x.peer||'-')}</td>
-      <td>${esc(x.target||'-')}</td><td class="${x.state==='established'?'est':''}">${esc(x.state||'-')}</td>
-      <td>v${x.protocol_version||'?'}</td>
-      <td class="num">${(x.up_kb_s||0).toFixed(1)}</td>
-      <td class="num">${(x.down_kb_s||0).toFixed(1)}</td>
-      <td class="num">${fmtBytes(x.up_bytes||0)}</td>
-      <td class="num">${fmtBytes(x.down_bytes||0)}</td>
-      <td class="num">${fmtDuration(x.duration_seconds||0)}</td>
-    </tr>`).join('');
-  }catch(e){
-    document.getElementById('rows').innerHTML='<tr><td colspan="10" class="muted">获取状态失败: '+esc(e)+'</td></tr>';
-  }
-}
-refresh(); setInterval(refresh, 1000);
-</script>
-</body>
-</html>)HTML";
 
 void FillDnsDefault(tbox::Json &js_dns)
 {
@@ -238,12 +191,13 @@ void Module::onFillDefaultConfig(tbox::Json &js) const
 {
     js["bind"] = "0.0.0.0:8443";
     js["backlog"] = 20;
-    js["target"] = "127.0.0.1:1080";
+    js["target"] = "";
     js["key"] = "";
     js["key_file"] = "";
     js["clients"] = tbox::Json::array();
-    js["client_binds"] = tbox::Json::array({"127.0.0.1:1080"});
     js["web_bind"] = "127.0.0.1:8080";
+    js["web_username"] = "admin";
+    js["web_password"] = "";
     js["timeout"] = 10;
 
     tbox::Json &js_dns = js["dns"];
@@ -257,6 +211,15 @@ const std::string* ServerConfig::FindClientKey(const std::string &client_id) con
             return &client.key;
     }
     return nullptr;
+}
+
+std::string ServerConfig::FindClientName(const std::string &client_id) const
+{
+    for (const auto &client : clients) {
+        if (client.id == client_id)
+            return client.name.empty() ? client.id : client.name;
+    }
+    return client_id;
 }
 
 bool ServerConfig::GetClientBinds(const std::string &client_id,
@@ -325,19 +288,30 @@ bool Module::loadClients(const tbox::Json &js)
         }
 
         std::string id;
+        std::string name;
         std::string key;
         std::string key_file;
         std::string bind;
         tbox::util::json::GetField(item, "id", id);
+        tbox::util::json::GetField(item, "name", name);
         tbox::util::json::GetField(item, "key", key);
         tbox::util::json::GetField(item, "key_file", key_file);
         tbox::util::json::GetField(item, "bind", bind);
         id = TrimWhitespace(id);
+        name = TrimWhitespace(name);
         key = TrimWhitespace(key);
         bind = TrimWhitespace(bind);
 
         if (!IsValidClientId(id)) {
             LogErr("clients[%u] has invalid id; expect 1..64 printable bytes", index);
+            return false;
+        }
+
+        if (name.empty())
+            name = id;
+        else if (!IsValidClientId(name)) {
+            LogErr("client %s has invalid name; expect 1..64 printable bytes",
+                   id.c_str());
             return false;
         }
 
@@ -385,6 +359,7 @@ bool Module::loadClients(const tbox::Json &js)
 
         ClientCredential client;
         client.id = id;
+        client.name = name;
         client.key = key;
         client.binds_set = binds_set;
         client.binds = binds;
@@ -401,10 +376,14 @@ bool Module::onInit(const tbox::Json &js)
     tbox::util::json::GetField(js, "timeout", config_.timeout_seconds);
 
     std::string target;
-    if (!tbox::util::json::GetField(js, "target", target) ||
-        !SplitHostPort(target, config_.target_host, config_.target_port)) {
-        LogErr("invalid \"target\", expect host:port");
-        return false;
+    if (tbox::util::json::GetField(js, "target", target) && !target.empty()) {
+        if (!SplitHostPort(target, config_.target_host, config_.target_port)) {
+            LogErr("invalid \"target\", expect host:port");
+            return false;
+        }
+    } else {
+        config_.target_host.clear();
+        config_.target_port = 0;
     }
 
     if (config_.timeout_seconds <= 0)
@@ -421,6 +400,18 @@ bool Module::onInit(const tbox::Json &js)
 
     tbox::util::json::GetField(js, "web_bind", config_.web_bind);
     config_.web_bind = TrimWhitespace(config_.web_bind);
+    tbox::util::json::GetField(js, "web_username", config_.web_username);
+    tbox::util::json::GetField(js, "web_password", config_.web_password);
+    config_.web_username = TrimWhitespace(config_.web_username);
+    if (config_.web_username.empty())
+        config_.web_username = "admin";
+
+    if (!config_.web_password.empty()) {
+        web_auth_value_ = "Basic " +
+            Base64Encode(config_.web_username + ":" + config_.web_password);
+    } else {
+        web_auth_value_.clear();
+    }
 
     if (!loadKey(js) || !loadClients(js))
         return false;
@@ -448,7 +439,7 @@ bool Module::onInit(const tbox::Json &js)
                 static_cast<unsigned int>(endpoint.port));
 
     for (const auto &client : config_.clients)
-        LogInfo("authorized client id: %s", client.id.c_str());
+        LogInfo("authorized client: %s (%s)", client.name.c_str(), client.id.c_str());
 
     if (!tcp_acceptor_->initialize(
             tbox::network::SockAddr::FromString(config_.bind), config_.backlog)) {
@@ -503,8 +494,26 @@ bool Module::initWeb()
     return true;
 }
 
+bool Module::checkWebAuth(const tbox::http::server::ContextSptr &ctx) const
+{
+    if (web_auth_value_.empty())
+        return true;
+
+    const auto &headers = ctx->req().headers;
+    const auto it = tbox::http::FindHeader(headers, "Authorization");
+    return it != headers.end() && it->second == web_auth_value_;
+}
+
 void Module::onHttpRequest(tbox::http::server::ContextSptr ctx)
 {
+    if (!checkWebAuth(ctx)) {
+        ctx->res().status_code = tbox::http::StatusCode::k401_Unauthorized;
+        ctx->res().headers["WWW-Authenticate"] = "Basic realm=\"cpp-tunnel\"";
+        ctx->res().headers["Content-Type"] = "text/plain; charset=utf-8";
+        ctx->res().body = "Authentication required\n";
+        return;
+    }
+
     const auto &path = ctx->req().url.path;
 
     if (path == "/api/stats") {
@@ -518,7 +527,7 @@ void Module::onHttpRequest(tbox::http::server::ContextSptr ctx)
     if (path == "/") {
         ctx->res().status_code = tbox::http::StatusCode::k200_OK;
         ctx->res().headers["Content-Type"] = "text/html; charset=utf-8";
-        ctx->res().body = kDashboardHtml;
+        ctx->res().body = GetDashboardHtml();
         return;
     }
 
@@ -555,10 +564,16 @@ std::string Module::buildStatsJson()
 
             tbox::Json row;
             row["client_id"] = stats.client_id;
+            row["client_name"] = stats.client_name;
+            row["channel"] = stats.channel;
             row["peer"] = stats.peer;
-            row["target"] = stats.target;
+            row["client_ip"] = stats.client_ip;
+            row["source"] = stats.source;
+            row["remote"] = stats.remote;
+            row["proto"] = stats.proto;
             row["state"] = stats.state;
             row["protocol_version"] = stats.protocol_version;
+            row["presence"] = stats.presence;
             row["up_bytes"] = stats.up_bytes;
             row["down_bytes"] = stats.down_bytes;
             row["up_kb_s"] = stats.up_kb_s;
@@ -606,7 +621,8 @@ bool Module::onStart()
         if (!web_server_->start())
             LogErr("web server start fail: %s", config_.web_bind.c_str());
         else
-            LogInfo("web monitor: http://%s/", config_.web_bind.c_str());
+            LogInfo("web monitor: http://%s/ (auth=%s)", config_.web_bind.c_str(),
+                    web_auth_value_.empty() ? "disabled" : "basic");
     }
 
     LogInfo("tunnel server started, listen: %s", config_.bind.c_str());
@@ -644,9 +660,12 @@ void Module::toJson(tbox::Json &js) const
 {
     tbox::main::Module::toJson(js);
     js["bind"] = config_.bind;
-    js["target"] = config_.target_host + ":" + std::to_string(config_.target_port);
+    js["target"] = config_.target_host.empty()
+                       ? std::string()
+                       : config_.target_host + ":" + std::to_string(config_.target_port);
     js["client_bind_count"] = config_.client_binds.size();
     js["web_bind"] = config_.web_bind;
+    js["web_auth"] = !web_auth_value_.empty();
     js["timeout"] = config_.timeout_seconds;
     js["has_key"] = !config_.key.empty();
     js["client_count"] = config_.clients.size();

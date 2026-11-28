@@ -14,9 +14,10 @@
 #include <string>
 #include <vector>
 
-#include "win_bootstrap.h"
 #include "win_config.h"
+#include "win_presence.h"
 #include "win_session.h"
+#include "win_udp_relay.h"
 
 namespace {
 
@@ -106,10 +107,13 @@ SOCKET CreateListener(const std::string &host, uint16_t port, int backlog,
 
 void RunSession(SOCKET client_socket, std::vector<sockaddr_in> servers,
                 std::string key, std::string client_id,
+                std::string channel_name, std::string proto,
+                std::string remote_host, uint16_t remote_port,
                 int timeout_seconds, int id)
 {
     cpp_tunnel::win32::Session session(client_socket, servers, key, client_id,
-                                       timeout_seconds, id);
+                                       channel_name, proto, remote_host,
+                                       remote_port, timeout_seconds, id);
     session.Run();
 }
 
@@ -118,6 +122,10 @@ struct SessionThreadParam {
     std::vector<sockaddr_in> servers;
     std::string key;
     std::string client_id;
+    std::string channel_name;
+    std::string proto;
+    std::string remote_host;
+    uint16_t remote_port;
     int timeout_seconds;
     int id;
 };
@@ -126,6 +134,7 @@ DWORD WINAPI SessionThreadProc(LPVOID param)
 {
     SessionThreadParam *p = static_cast<SessionThreadParam*>(param);
     RunSession(p->client_socket, p->servers, p->key, p->client_id,
+               p->channel_name, p->proto, p->remote_host, p->remote_port,
                p->timeout_seconds, p->id);
     delete p;
     return 0;
@@ -136,6 +145,10 @@ struct AcceptParam {
     std::vector<sockaddr_in> servers;
     std::string key;
     std::string client_id;
+    std::string channel_name;
+    std::string proto;
+    std::string remote_host;
+    uint16_t remote_port;
     int timeout_seconds;
 };
 
@@ -155,9 +168,10 @@ DWORD WINAPI AcceptThreadProc(LPVOID param)
         const int id = static_cast<int>(
             InterlockedIncrement(&g_next_session_id));
 
-        auto *session_param = new SessionThreadParam{client_socket, p->servers,
-                                                    p->key, p->client_id,
-                                                    p->timeout_seconds, id};
+        auto *session_param = new SessionThreadParam{
+            client_socket, p->servers, p->key, p->client_id,
+            p->channel_name, p->proto, p->remote_host, p->remote_port,
+            p->timeout_seconds, id};
         HANDLE thread = ::CreateThread(nullptr, 0, SessionThreadProc,
                                        session_param, 0, nullptr);
         if (thread != nullptr) {
@@ -240,75 +254,114 @@ int main(int argc, char *argv[])
     std::printf("  auth: %s\n", auth.c_str());
     std::fflush(stdout);
 
-    std::vector<cpp_tunnel::ClientBindEndpoint> binds;
+    if (cfg.channels.empty() || cfg.channels.size() > kMaxListeners) {
+        std::fprintf(stderr, "invalid channel count: %u\n",
+                     static_cast<unsigned int>(cfg.channels.size()));
+        ::WSACleanup();
+        return 1;
+    }
 
+    std::vector<cpp_tunnel::win32::UdpRelayManager*> udp_managers;
+    std::string channel_text;
+
+    cpp_tunnel::win32::Presence *presence = nullptr;
     if (!cfg.client_id.empty()) {
-        while (InterlockedCompareExchange(&g_stop, 0, 0) == 0) {
-            if (cpp_tunnel::win32::FetchClientConfig(
-                    servers, cfg.server_port, cfg.key, cfg.client_id,
-                    cfg.timeout_seconds, binds, error))
-                break;
-
-            std::fprintf(stderr, "fetch client config fail: %s; retry in 3s\n",
-                         error.c_str());
-            ::Sleep(3000);
-        }
+        presence = new cpp_tunnel::win32::Presence(
+            servers, cfg.key, cfg.client_id, cfg.timeout_seconds);
+        presence->Start();
     } else {
-        binds.push_back(cpp_tunnel::ClientBindEndpoint{cfg.bind_host, cfg.bind_port});
+        std::fprintf(stderr, "presence connection requires client_id; skipped\n");
     }
 
-    if (InterlockedCompareExchange(&g_stop, 0, 0) != 0 || binds.empty()) {
-        ::WSACleanup();
-        return 1;
-    }
+    auto stop_presence = [&]() {
+        if (presence != nullptr) {
+            presence->Stop();
+            delete presence;
+            presence = nullptr;
+        }
+    };
 
-    if (binds.size() > kMaxListeners) {
-        std::fprintf(stderr, "too many bind endpoints: %u\n",
-                     static_cast<unsigned int>(binds.size()));
-        ::WSACleanup();
-        return 1;
-    }
-
-    std::string bind_text;
-    for (const auto &bind : binds) {
-        SOCKET listener = CreateListener(bind.host, bind.port, cfg.backlog, error);
-        if (listener == INVALID_SOCKET) {
-            std::fprintf(stderr, "listener error: %s\n", error.c_str());
-            for (LONG i = 0; i < InterlockedCompareExchange(&g_listener_count, 0, 0); ++i) {
-                if (g_listeners[i] != INVALID_SOCKET)
-                    ::closesocket(g_listeners[i]);
+    for (const auto &channel : cfg.channels) {
+        if (channel.proto == "tcp") {
+            SOCKET listener = CreateListener(channel.local_host, channel.local_port,
+                                             cfg.backlog, error);
+            if (listener == INVALID_SOCKET) {
+                std::fprintf(stderr, "listener error: %s\n", error.c_str());
+                stop_presence();
+                for (auto *manager : udp_managers) {
+                    manager->Stop();
+                    delete manager;
+                }
+                for (LONG i = 0; i < InterlockedCompareExchange(&g_listener_count, 0, 0); ++i) {
+                    if (g_listeners[i] != INVALID_SOCKET)
+                        ::closesocket(g_listeners[i]);
+                }
+                ::WSACleanup();
+                return 1;
             }
-            ::WSACleanup();
-            return 1;
+
+            const LONG index = InterlockedIncrement(&g_listener_count) - 1;
+            g_listeners[index] = listener;
+
+            auto *param = new AcceptParam{
+                listener, servers, cfg.key, cfg.client_id, channel.name,
+                channel.proto, channel.remote_host, channel.remote_port,
+                cfg.timeout_seconds};
+            HANDLE thread = ::CreateThread(nullptr, 0, AcceptThreadProc, param, 0, nullptr);
+            if (thread == nullptr) {
+                std::fprintf(stderr, "create accept thread fail\n");
+                delete param;
+                ::closesocket(listener);
+                g_listeners[index] = INVALID_SOCKET;
+                stop_presence();
+                ::WSACleanup();
+                return 1;
+            }
+            ::CloseHandle(thread);
+
+        } else if (channel.proto == "udp") {
+            auto *manager = new cpp_tunnel::win32::UdpRelayManager(
+                channel, servers, cfg.key, cfg.client_id, cfg.timeout_seconds);
+            if (!manager->Start()) {
+                std::fprintf(stderr, "udp bind fail: %s:%u\n",
+                             channel.local_host.c_str(),
+                             static_cast<unsigned int>(channel.local_port));
+                delete manager;
+                stop_presence();
+                for (auto *m : udp_managers) {
+                    m->Stop();
+                    delete m;
+                }
+                for (LONG i = 0; i < InterlockedCompareExchange(&g_listener_count, 0, 0); ++i) {
+                    if (g_listeners[i] != INVALID_SOCKET)
+                        ::closesocket(g_listeners[i]);
+                }
+                ::WSACleanup();
+                return 1;
+            }
+            udp_managers.push_back(manager);
         }
 
-        const LONG index = InterlockedIncrement(&g_listener_count) - 1;
-        g_listeners[index] = listener;
-
-        auto *param = new AcceptParam{listener, servers, cfg.key,
-                                      cfg.client_id, cfg.timeout_seconds};
-        HANDLE thread = ::CreateThread(nullptr, 0, AcceptThreadProc, param, 0, nullptr);
-        if (thread == nullptr) {
-            std::fprintf(stderr, "create accept thread fail\n");
-            delete param;
-            ::closesocket(listener);
-            g_listeners[index] = INVALID_SOCKET;
-            ::WSACleanup();
-            return 1;
-        }
-        ::CloseHandle(thread);
-
-        if (!bind_text.empty())
-            bind_text += ",";
-        bind_text += bind.host + ":" + std::to_string(bind.port);
+        if (!channel_text.empty())
+            channel_text += ",";
+        channel_text += channel.name + "(" + channel.proto + ")=" +
+                        channel.local_host + ":" +
+                        std::to_string(channel.local_port);
     }
 
-    std::printf("  local socks5: %s\n", bind_text.c_str());
+    std::printf("  channels: %s\n", channel_text.c_str());
     std::printf("ready\n");
     std::fflush(stdout);
 
     while (InterlockedCompareExchange(&g_stop, 0, 0) == 0)
         ::Sleep(200);
+
+    stop_presence();
+
+    for (auto *manager : udp_managers) {
+        manager->Stop();
+        delete manager;
+    }
 
     for (LONG i = 0; i < InterlockedCompareExchange(&g_listener_count, 0, 0); ++i) {
         if (g_listeners[i] != INVALID_SOCKET) {

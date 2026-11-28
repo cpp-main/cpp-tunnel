@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
+#include <vector>
 
 #include "../common/config_util.h"
 #include "../common/protocol.h"
@@ -16,7 +18,9 @@ class JsonLite {
   public:
     explicit JsonLite(const std::string &text) : text_(text) { }
 
-    bool FindObject(const std::string &name, std::map<std::string, std::string> &fields,
+    bool FindObject(const std::string &name,
+                    std::map<std::string, std::string> &fields,
+                    std::vector<std::map<std::string, std::string>> &channels,
                     std::string &error)
     {
         SkipWs();
@@ -50,7 +54,7 @@ class JsonLite {
                     error = "\"" + name + "\" is not an object";
                     return false;
                 }
-                if (!ParseFlatObject(fields)) {
+                if (!ParseFlatObject(fields, &channels)) {
                     error = "invalid \"" + name + "\" object";
                     return false;
                 }
@@ -256,7 +260,38 @@ class JsonLite {
         }
     }
 
-    bool ParseFlatObject(std::map<std::string, std::string> &fields)
+    bool ParseArrayOfObjects(std::vector<std::map<std::string, std::string>> &items)
+    {
+        if (!Expect('['))
+            return false;
+
+        for (;;) {
+            SkipWs();
+            if (Peek() == ']') {
+                ++pos_;
+                return true;
+            }
+
+            std::map<std::string, std::string> item;
+            if (!ParseFlatObject(item, nullptr))
+                return false;
+            items.push_back(item);
+
+            SkipWs();
+            if (Peek() == ',') {
+                ++pos_;
+                continue;
+            }
+            if (Peek() == ']') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool ParseFlatObject(std::map<std::string, std::string> &fields,
+                         std::vector<std::map<std::string, std::string>> *channels)
     {
         if (!Expect('{'))
             return false;
@@ -282,8 +317,12 @@ class JsonLite {
                 if (!SkipObject())
                     return false;
             } else if (c == '[') {
-                if (!SkipArray())
+                if (key == "channels" && channels != nullptr) {
+                    if (!ParseArrayOfObjects(*channels))
+                        return false;
+                } else if (!SkipArray()) {
                     return false;
+                }
             } else if (c == '"') {
                 std::string value;
                 if (!ParseString(value))
@@ -336,8 +375,9 @@ bool LoadClientConfig(const std::string &path, ClientConfig &cfg, std::string &e
     const std::string text = buffer.str();
 
     std::map<std::string, std::string> fields;
+    std::vector<std::map<std::string, std::string>> channel_fields;
     JsonLite parser(text);
-    if (!parser.FindObject("tunnel-client", fields, error))
+    if (!parser.FindObject("tunnel-client", fields, channel_fields, error))
         return false;
 
     const std::string bind = GetField(fields, "bind");
@@ -391,6 +431,55 @@ bool LoadClientConfig(const std::string &path, ClientConfig &cfg, std::string &e
             return false;
         }
         cfg.timeout_seconds = static_cast<int>(value);
+    }
+
+    size_t index = 0;
+    std::set<std::string> names;
+    for (const auto &item : channel_fields) {
+        ChannelConfig channel;
+        channel.name = TrimWhitespace(GetField(item, "name"));
+        channel.proto = TrimWhitespace(GetField(item, "proto"));
+        const std::string local = GetField(item, "local");
+        const std::string remote = GetField(item, "remote");
+
+        if (channel.name.empty())
+            channel.name = "channel" + std::to_string(index + 1);
+        if (!IsValidClientId(channel.name)) {
+            error = "invalid channel name at index " + std::to_string(index);
+            return false;
+        }
+        if (!names.insert(channel.name).second) {
+            error = "duplicate channel name: " + channel.name;
+            return false;
+        }
+
+        if (channel.proto.empty())
+            channel.proto = "tcp";
+        if (channel.proto != "tcp" && channel.proto != "udp") {
+            error = "unsupported channel proto: " + channel.proto;
+            return false;
+        }
+
+        if (!SplitHostPort(local, channel.local_host, channel.local_port)) {
+            error = "invalid channel local address: " + local;
+            return false;
+        }
+        if (!SplitHostPort(remote, channel.remote_host, channel.remote_port)) {
+            error = "invalid channel remote address: " + remote;
+            return false;
+        }
+
+        cfg.channels.push_back(channel);
+        ++index;
+    }
+
+    if (cfg.channels.empty()) {
+        ChannelConfig channel;
+        channel.name = "legacy";
+        channel.proto = "tcp";
+        channel.local_host = cfg.bind_host;
+        channel.local_port = cfg.bind_port;
+        cfg.channels.push_back(channel);
     }
 
     return true;

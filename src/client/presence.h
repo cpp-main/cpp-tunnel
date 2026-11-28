@@ -1,5 +1,5 @@
-#ifndef CPP_TUNNEL_CLIENT_BOOTSTRAP_H
-#define CPP_TUNNEL_CLIENT_BOOTSTRAP_H
+#ifndef CPP_TUNNEL_CLIENT_PRESENCE_H
+#define CPP_TUNNEL_CLIENT_PRESENCE_H
 
 #include <cstdint>
 #include <string>
@@ -19,30 +19,24 @@ namespace client {
 
 struct ClientConfig;
 
-//! 启动时通过一次 control 握手向 server 获取本地监听地址。
-class Bootstrap {
+//! 常驻在线连接：client 启动即连接 server，断线自动重连；不承载业务数据。
+class Presence {
   public:
-    class Parent {
-      public:
-        virtual tbox::dns::Dns& dns() = 0;
-        virtual const ClientConfig& config() const = 0;
-        virtual void onBootstrapFinished(bool ok,
-                                         const std::vector<ClientBindEndpoint> &binds) = 0;
-    };
-
-  public:
-    Bootstrap(tbox::main::Context &ctx, Parent &parent);
-    ~Bootstrap();
+    Presence(tbox::main::Context &ctx, tbox::dns::Dns &dns,
+             const ClientConfig &config);
+    ~Presence();
 
     void start();
     void stop();
 
   private:
     enum class State {
+        kIdle,
         kResolving,
         kConnecting,
         kHandshaking,
-        kWaitConfig,
+        kOnline,
+        kRetryDelay,
         kTerm,
     };
 
@@ -54,27 +48,25 @@ class Bootstrap {
     void onDisconnected();
     void onReceived(tbox::network::Buffer &buff);
     void onTimeout();
-
-    void processHandshake();
-    bool setupCipher();
-    void processRecords();
-    void finish(bool ok,
-                const std::vector<ClientBindEndpoint> &binds =
-                    std::vector<ClientBindEndpoint>());
+    void onRetry();
+    void onHeartbeat();
+    bool sendPing();
+    void scheduleRetry();
     void resetConnector();
 
   private:
     tbox::main::Context &ctx_;
-    Parent &parent_;
+    tbox::dns::Dns &dns_;
+    const ClientConfig &config_;
     tbox::event::TimerEvent *timeout_timer_;
+    tbox::event::TimerEvent *retry_timer_;
+    tbox::event::TimerEvent *heartbeat_timer_;
     tbox::network::TcpConnector *connector_ = nullptr;
     tbox::network::TcpConnection *conn_ = nullptr;
 
-    State state_ = State::kResolving;
+    State state_ = State::kIdle;
     TunnelHandshake handshake_;
-    TunnelCipher recv_cipher_;
-    RecordDecoder decoder_;
-
+    TunnelCipher send_cipher_;
     tbox::dns::Dns::Token dns_token_;
     std::vector<tbox::network::IPAddress> server_ip_vec_;
     size_t server_ip_index_ = 0;
@@ -84,4 +76,4 @@ class Bootstrap {
 
 }
 }
-#endif //CPP_TUNNEL_CLIENT_BOOTSTRAP_H
+#endif //CPP_TUNNEL_CLIENT_PRESENCE_H

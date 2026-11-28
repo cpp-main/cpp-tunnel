@@ -95,10 +95,17 @@ uint32_t Load32Be(const uint8_t *p)
 
 Session::Session(SOCKET local_socket, const std::vector<sockaddr_in> &servers,
                  const std::string &key, const std::string &client_id,
+                 const std::string &channel_name, const std::string &proto,
+                 const std::string &remote_host, uint16_t remote_port,
                  int timeout_seconds, int id)
   : local_socket_(local_socket)
   , servers_(servers)
   , key_(key)
+  , channel_name_(channel_name)
+  , proto_(proto)
+  , remote_host_(remote_host)
+  , remote_port_(remote_port)
+  , has_remote_target_(!remote_host.empty() && remote_port != 0)
   , timeout_seconds_(timeout_seconds > 0 ? timeout_seconds : 10)
   , id_(id)
   , handshake_(key, client_id)
@@ -253,6 +260,39 @@ bool Session::Handshake()
     return true;
 }
 
+bool Session::SendConnectRequest()
+{
+    ConnectRequest request;
+    request.channel_name = channel_name_;
+    request.proto = proto_.empty() ? "tcp" : proto_;
+    request.host = remote_host_;
+    request.port = remote_port_;
+
+    sockaddr_in local_peer;
+    int local_peer_len = sizeof(local_peer);
+    if (::getpeername(local_socket_, reinterpret_cast<sockaddr*>(&local_peer),
+                      &local_peer_len) == 0) {
+        char ip[INET_ADDRSTRLEN] = {0};
+        if (::inet_ntop(AF_INET, &local_peer.sin_addr, ip, sizeof(ip)) != nullptr) {
+            request.source = std::string(ip) + ":" +
+                             std::to_string(ntohs(local_peer.sin_port));
+        }
+    }
+
+    std::vector<uint8_t> payload;
+    if (!EncodeConnectRequest(request, payload))
+        return false;
+
+    std::vector<uint8_t> wire;
+    if (!send_cipher_.Seal(kRecordConnect, payload.data(), payload.size(), wire) ||
+        !SendAll(tunnel_socket_, wire.data(), wire.size()))
+        return false;
+
+    Log("connect request: channel=%s, remote=%s:%u", channel_name_.c_str(),
+        remote_host_.c_str(), static_cast<unsigned int>(remote_port_));
+    return true;
+}
+
 void Session::PumpLocalToTunnel()
 {
     std::vector<uint8_t> buffer(65536);
@@ -374,6 +414,13 @@ void Session::Run()
     SetNoDelay(local_socket_);
 
     if (!ConnectTunnel() || !Handshake()) {
+        Abort();
+        CloseSockets();
+        return;
+    }
+
+    if (has_remote_target_ && !SendConnectRequest()) {
+        Log("send connect request fail");
         Abort();
         CloseSockets();
         return;

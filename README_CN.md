@@ -8,35 +8,37 @@
 
 ## 介绍
 
-`cpp-tunnel` 是为 [cpp-socks5](../cpp-socks5) 设计的加密通信隧道。它把用户电脑上的本地端口透明映射到服务器上的 `cpp-socks5`：
+`cpp-tunnel` 是面向 [cpp-socks5](../cpp-socks5) 等服务的加密通信隧道。client 通过 `channels` 配置若干本地 TCP/UDP 入口，server 按每个连接指定的 `remote` 建立到服务器的目标连接：
 
 ```text
 浏览器 / 应用
-      │  SOCKS5
+      │  TCP / UDP
       ▼
-cpp-tunnel-client (用户电脑, 127.0.0.1:1080)
+cpp-tunnel-client (用户电脑, channels[].local)
       │  ChaCha20-Poly1305 加密隧道
       ▼
 cpp-tunnel-server (服务器, 0.0.0.0:8443)
-      │  原始 SOCKS5 字节流
+      │  channels[].remote
       ▼
-cpp-socks5 (服务器本机, 127.0.0.1:1080)
+cpp-socks5 / 其它服务 (如 127.0.0.1:1080)
       │
       ▼
 目标网站
 ```
 
-client 不解析 SOCKS5，只负责把本地 TCP 字节流加密后送走；server 收到后原样连接 `cpp-socks5`。因此 SOCKS5 认证、CONNECT、域名解析等行为全部保持原样。
+例如把本地 `127.0.0.1:1080` 映射到服务器本机的 `cpp-socks5 127.0.0.1:1080`，同时可再配置 UDP 通道或其它 TCP 服务。client 不解析 SOCKS5，只透传字节流或 UDP 数据报。
 
 ## 功能
 
 - Linux client、Linux server，基于 `cpp-tbox v1.18.0` 的 Module / Session 结构，风格与 cpp-socks5 一致。
 - Windows client，原生 WinSock 实现，复用同一套协议与加密代码。
 - 每条本地 TCP 连接对应一条独立加密隧道和一条上游 TCP 连接。
+- 每个本地 UDP 源地址对应一条加密隧道和 server 端独立 UDP socket，保证回复能回到原源端口。
+- client 通过 `channels` 配置多个 TCP/UDP 入口，每个入口分别指定本地监听地址与远端目标。
 - 支持服务端为每个 client 配置独立密钥（`clients` + `client_id`，协议 v2）。
 - 同一个 `client_id` 可被多台 client 同时使用；服务端按连接独立管理，不限制同 ID 并发。
-- client 本地监听地址由 server 下发，支持一次下发多个地址与端口。
-- 服务端提供 Web 实时监控：client_id、客户端地址、SOCKS5 目标、上下行 KB/s、累计流量。
+- client 启动后立即建立常驻在线连接，断线自动重连；即使没有业务流量，Web 也能看到 client 在线。
+- 服务端提供 Web 实时监控：按 `client_id` 分组、可收起/展开，展示通道、客户端地址、远端目标、上下行 KB/s、累计流量。
 - 兼容原有共享密钥模式（不配置 `client_id` 时使用协议 v1）。
 - ChaCha20-Poly1305 AEAD，双向独立会话密钥。
 - HMAC-SHA256 双向身份认证，PSK 不直接出现在网络上。
@@ -136,23 +138,24 @@ cmake --build build-win --config Release
   "tunnel-server": {
     "bind": "0.0.0.0:8443",
     "backlog": 20,
-    "target": "127.0.0.1:1080",
-    "key": "替换为共享随机长密钥，可留空",
+    "target": "",
+    "key": "旧版 v1 共享密钥，可留空",
     "key_file": "",
     "clients": [
       {
         "id": "laptop",
-        "key": "laptop 独立密钥",
-        "binds": ["127.0.0.1:1080", "127.0.0.1:8081"]
+        "name": "笔记本",
+        "key": "laptop 独立密钥"
       },
       {
         "id": "phone",
-        "key_file": "/etc/cpp-tunnel/phone.key",
-        "binds": ["127.0.0.1:1080"]
+        "name": "手机",
+        "key_file": "/etc/cpp-tunnel/phone.key"
       }
     ],
-    "client_binds": ["127.0.0.1:1080"],
     "web_bind": "127.0.0.1:8080",
+    "web_username": "admin",
+    "web_password": "CHANGE_ME_WEB_PASSWORD",
     "timeout": 10
   }
 }
@@ -162,15 +165,17 @@ cmake --build build-win --config Release
 |---|---|
 | `bind` | 隧道监听地址，默认 `0.0.0.0:8443` |
 | `backlog` | listen backlog |
-| `target` | 服务器上 `cpp-socks5` 的地址，默认 `127.0.0.1:1080` |
+| `target` | 旧版客户端的兼容目标；新客户端从自己的 `channels[].remote` 指定，通常留空 |
 | `key` | 旧版 v1 共享密钥；为空表示禁用 v1 |
 | `key_file` | 保存 v1 密钥的文件，自动去除首尾空白 |
-| `clients` | v2 client 列表；每项含 `id`、`key`/`key_file`，可选 `binds` |
-| `binds` | 该 `client_id` 的本地监听地址数组；client 会同时绑定全部地址 |
-| `client_binds` | 未给单个 client 配置 `binds` 时的默认监听地址数组 |
+| `clients` | v2 client 列表；每项含 `id`、可选 `name`、`key` 或 `key_file` |
 | `web_bind` | Web 监控监听地址，默认 `127.0.0.1:8080`；空字符串关闭 |
+| `web_username` | Web Basic Auth 用户名，默认 `admin` |
+| `web_password` | Web Basic Auth 密码；非空时启用登录，空表示不鉴权 |
 | `timeout` | 握手 / 建连超时秒数，默认 10 |
-| `dns` | 可选。target 为域名时使用，配置格式与 cpp-socks5 相同 |
+| `dns` | 可选。server 解析旧版 target 或域名 remote 时使用 |
+
+> 日志配置中的 `"tbox.network": 1` 用于屏蔽 tbox 对非阻塞 `connect()` 返回 `EINPROGRESS` 的无害警告，同时保留 network 错误日志。
 
 ### 客户端
 
@@ -182,20 +187,39 @@ cmake --build build-win --config Release
     "client_id": "laptop",
     "key": "该 client 在服务端 clients 中对应的密钥",
     "key_file": "",
-    "timeout": 10
+    "timeout": 10,
+    "channels": [
+      {
+        "name": "socks5",
+        "proto": "tcp",
+        "local": "127.0.0.1:1080",
+        "remote": "127.0.0.1:1080"
+      },
+      {
+        "name": "dns",
+        "proto": "udp",
+        "local": "127.0.0.1:5353",
+        "remote": "8.8.8.8:53"
+      }
+    ]
   }
 }
 ```
 
 | 字段 | 说明 |
 |---|---|
-| `backlog` | listen backlog |
+| `backlog` | TCP listen backlog |
 | `server` | tunnel server 的 `host:port`，主机名会通过 DNS 解析 |
-| `client_id` | 为空使用 v1 共享密钥；填写后使用 v2，并获取服务端配置的监听地址 |
+| `client_id` | 为空使用 v1 共享密钥；填写后使用 v2 |
 | `key` / `key_file` | 该 client 的预共享密钥 |
 | `timeout` | 握手 / 建连超时秒数，默认 10 |
+| `channels` | 本地入口列表，至少一项；每项独立监听 |
+| `channels[].name` | 通道名，用于日志和 Web 展示；缺省自动生成 |
+| `channels[].proto` | `tcp` 或 `udp` |
+| `channels[].local` | client 本地监听地址，如 `0.0.0.0:1080` |
+| `channels[].remote` | server 要连接的远端地址，如 `127.0.0.1:1080` |
 | `dns` | 可选。server 为域名时使用 |
-| `bind` | 仅 v1 兼容回退使用；v2 时由服务端 `binds` 下发，client 配置中无需填写 |
+| `bind` | 旧配置兼容，仅在没有 `channels` 时作为单 TCP 通道的本地地址 |
 
 Windows client 直接使用同一份 JSON 配置，例如把 `config/client.conf` 放在 exe 旁边并运行：
 
@@ -203,17 +227,26 @@ Windows client 直接使用同一份 JSON 配置，例如把 `config/client.conf
 cpp-tunnel-client.exe -c client.conf
 ```
 
-> Windows client 只读取 `tunnel-client` 对象中的 `bind`、`server`、`client_id`、`key`、`key_file`、`timeout`；日志与 DNS 配置由 Windows 系统解析器处理。v2 模式下 `bind` 仅作为兼容回退。
+> Windows client 读取 `tunnel-client` 对象中的 `server`、`client_id`、`key`、`key_file`、`timeout`、`channels`；日志与 DNS 配置由 Windows 系统解析器处理。
 
-### v1 / v2 兼容规则
+### 兼容规则
 
-- client 不配置 `client_id`：使用 v1 共享密钥，服务端必须配置非空 `key`；监听地址使用 client 的 `bind` 或默认 `127.0.0.1:1080`。
-- client 配置 `client_id`：使用 v2，服务端必须在 `clients` 中找到同 ID，并使用该 ID 对应的密钥认证。
-- v2 启动时，client 先建立一条 control 隧道，向 server 获取 `binds` 列表，再为每个地址创建监听器；监听地址不在 client 配置中指定。
-- 同一个 `client_id` 可以被多台 client 同时使用；每台 client 根据自己的机器绑定同一组本地地址即可。
+- client 不配置 `client_id`：使用 v1 共享密钥，服务端必须配置非空 `key`。
+- client 配置 `client_id`：使用 v2，服务端必须在 `clients` 中找到同 ID。
+- 每个数据会话在握手后发送 `Connect` 请求，携带 `channel`、`proto` 和 `remote`；server 按该请求连接目标。
+- client 启动时建立一条常驻 presence 连接（需要 `client_id`），用于在线状态展示；每 10 秒发送心跳，断线后每 3 秒重连，不承载业务数据。
+- server 30 秒未收到 presence 心跳即判定 client 离线，异常断开后 Web 不会长期显示 online。
+- 同一个 `client_id` 可以被多台 client 同时使用；各 client 的 `channels.local` 可以按本机需要自由设置。
 - 服务端同时配置 `key` 与 `clients` 时，新老 client 可共存。
 - 不同 client 的密钥可以完全不同；替换某个 client 的密钥不会影响其他 client。
 - `client_id` 在网络上明文传输，不是秘密；不要把它当作密码使用。
+
+### TCP 与 UDP
+
+- TCP 通道：每个本地 TCP 连接建立一条独立加密隧道，server 为它建立一条到 `remote` 的 TCP 连接。
+- UDP 通道：按本地 UDP 源地址（IP:端口）建立独立加密隧道和 server 端 UDP socket；不同本地源互不干扰，回复准确回到原源端口。
+- UDP 流空闲 60 秒后自动关闭；下一次数据报会重新建立。
+- 当前 `proto` 支持 `tcp`、`udp`；其它值启动时报错。
 
 ## Web 监控
 
@@ -223,10 +256,18 @@ server 默认在 `127.0.0.1:8080` 提供监控页面：
 http://127.0.0.1:8080/
 ```
 
+配置了非空 `web_password` 时，浏览器会弹出 Basic Auth 登录框，用户名为 `web_username`（默认 `admin`）。
+
 - `/api/stats` 返回 JSON，页面每秒自动刷新；
-- 展示每个连接：`client_id`、客户端 IP:端口、SOCKS5 目标地址、状态、协议版本、当前上行/下行 KB/s、累计上下行、连接时长；
-- 同一 `client_id` 的多个 client 会以多行显示，可按客户端地址区分；
-- 目标地址通过旁路解析 SOCKS5 CONNECT 请求获得，不改变转发数据；
+- client 组显示 client 连接 server 时的 IP 地址；
+- 通道下的连接行显示浏览器/本地应用访问 client 时的源地址；
+- 展示按 `client_id` 分组的可折叠列表，client 名称来自 server `clients[].name`；
+- client 组内再按通道分组，通道标题显示通道名、远端目标与 TCP/UDP 类型；
+- 通道下的连接行只显示：客户端地址、状态、上下行速率、上下行总量、时长；
+- 支持按上行/下行/总速率、上行/下行/总流量、时长排序，并可切换升序/降序；
+- 点击 client 或通道标题可收起/展开，刷新时保留状态；
+- client 无业务流量时，presence 连接仍会让该 client 显示为在线；
+- 远端目标是 client `channels[].remote`；tunnel 只负责透明转发，不解析上层协议；
 - 如需远程访问，请通过 SSH 隧道或反向代理，不要把无认证的监控端口直接暴露到公网。
 
 ## 生成密钥
@@ -276,11 +317,11 @@ cpp-tunnel-client.exe -c client.conf
 
 ## 安全建议
 
-- 服务器防火墙只开放 tunnel 端口（默认 8443），禁止公网访问 `cpp-socks5` 的 1080。
+- 服务端防火墙只开放 tunnel 端口（默认 8443），禁止公网访问 `cpp-socks5` 的 1080。
 - 推荐使用 `clients` + `client_id` 为每台设备配置独立密钥；撤销某台设备时只删除或替换其条目。
 - 使用 `openssl rand -base64 32` 级别的高熵密钥，避免可猜测口令。
-- 服务端下发的 client 监听地址建议使用 `127.0.0.1`，不要把本地 SOCKS5 入口暴露到局域网或公网。
-- Web 监控默认只监听 `127.0.0.1`，且无认证；远程查看请使用 SSH 隧道/反向代理并加访问控制。
+- `channels[].local` 建议使用 `127.0.0.1`，不要把本地代理入口暴露到局域网或公网。
+- Web 监控默认只监听 `127.0.0.1`；`web_password` 非空时启用 Basic Auth，远程查看仍建议使用 SSH 隧道/反向代理。
 - `client_id` 是明文标识，会出现在握手中；不要用密码或敏感信息作为 ID。
 - 本协议没有前向保密：PSK 泄漏后，历史密文可能被解密。对前向保密有要求时，需要在此基础上加入临时 ECDH。
 - 本协议没有流量填充，不能隐藏连接时间、方向和大致流量大小。
@@ -301,28 +342,27 @@ make test
 - 握手、双向认证、会话密钥一致性；
 - v1 共享密钥与 v2 `client_id` 独立密钥；
 - v1/v2 交叉版本拒绝、错误 client_id 拒绝；
-- control 配置下发与多监听地址编解码；
+- `Connect` 请求（TCP/UDP）编解码；
 - 多次加密记录的序列号与解密。
 
 端到端验证方法：
 
-1. 在服务器/本机运行 `cpp-socks5`（默认 1080）。
-2. 启动 `cpp-tunnel-server`，`target` 指向 `127.0.0.1:1080`。
-3. 启动 `cpp-tunnel-client`，`server` 指向 tunnel server。
-4. 用浏览器代理插件或 `curl` 验证：
-
-```bash
-curl --socks5 127.0.0.1:1080 http://example.com/
-```
+1. 在服务器上运行 `cpp-socks5`（仅监听 `127.0.0.1:1080`）。
+2. 启动 `cpp-tunnel-server`，使用上文的 `clients` 配置。
+3. 启动 `cpp-tunnel-client`，在 `channels` 中配置：
+   - TCP：`local=127.0.0.1:1080, remote=127.0.0.1:1080`；
+   - UDP：例如 `local=127.0.0.1:5353, remote=8.8.8.8:53`。
+4. 浏览器代理插件指向 client 的 TCP 通道；UDP 应用直接访问对应 `local` 地址。
 
 ## 已知限制
 
-- 只支持 TCP CONNECT 语义；不支持 UDP ASSOCIATE、BIND，与 cpp-socks5 当前能力一致。
-- 每条本地连接单独握手，没有多路复用；高并发短连接场景会增加握手开销。
+- TCP 支持完整的双向字节流；UDP 按本地源地址分流，UDP 流空闲 60 秒后回收。
+- 不支持 UDP 组播转发、UDP 多播加入等高级语义。
+- 每条本地连接/每个 UDP 源单独握手，没有多路复用；高并发短连接场景会增加握手开销。
 - 不支持 TCP 半关闭。
 - 同一个 `client_id` 可以多实例并发，但没有按 client 的连接数/流量配额；需要限流时可在系统层或后续版本增加。
-- Web 监控没有登录认证；默认仅监听回环地址。
-- 验证时发现部分 cpp-socks5 版本在“目标先关闭、源方向发送队列尚未排空”时会提前关闭会话，可能截断超大响应。这是上游关闭策略问题；cpp-tunnel 自身已通过 5 条并发 × 5 MiB 双向回环传输测试。若需要稳定下载超大文件，建议同时为 cpp-socks5 增加发送队列排空后再关闭的处理。
+- Web 监控使用 Basic Auth，密码为明文 HTTP 传输；默认仅监听回环地址，远程访问请使用 HTTPS 反向代理。
+- 验证时发现部分 cpp-socks5 版本在“目标先关闭、源方向发送队列尚未排空”时会提前关闭会话，可能截断超大响应。这是上游关闭策略问题；cpp-tunnel 自身已通过并发大流量回环测试。若需要稳定下载超大文件，建议同时为 cpp-socks5 增加发送队列排空后再关闭的处理。
 
 ## License
 

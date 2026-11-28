@@ -98,6 +98,83 @@ bool IsValidClientId(const std::string &client_id)
     return true;
 }
 
+bool EncodeConnectRequest(const ConnectRequest &request, std::vector<uint8_t> &payload)
+{
+    if (request.proto.empty() || request.proto.size() > kMaxConnectProtoSize ||
+        request.channel_name.size() > kMaxChannelNameSize ||
+        request.host.empty() || request.host.size() > kMaxConnectHostSize ||
+        request.source.size() > kMaxConnectSourceSize ||
+        request.port == 0)
+        return false;
+
+    payload.clear();
+    payload.push_back(2);   //!< request version，2 增加 source 字段
+    payload.push_back(static_cast<uint8_t>(request.proto.size()));
+    payload.insert(payload.end(), request.proto.begin(), request.proto.end());
+    payload.push_back(static_cast<uint8_t>(request.channel_name.size()));
+    payload.insert(payload.end(), request.channel_name.begin(), request.channel_name.end());
+    payload.push_back(static_cast<uint8_t>(request.host.size()));
+    payload.insert(payload.end(), request.host.begin(), request.host.end());
+    uint8_t port_bytes[2];
+    Store16Be(port_bytes, request.port);
+    payload.insert(payload.end(), port_bytes, port_bytes + 2);
+    payload.push_back(static_cast<uint8_t>(request.source.size()));
+    payload.insert(payload.end(), request.source.begin(), request.source.end());
+    return true;
+}
+
+bool DecodeConnectRequest(const uint8_t *data, size_t size, ConnectRequest &request)
+{
+    if (data == nullptr || size < 1)
+        return false;
+
+    const uint8_t version = data[0];
+    if (version != 1 && version != 2)
+        return false;
+
+    size_t offset = 1;
+
+    auto read_string = [&](size_t max_size, std::string &out) -> bool {
+        if (offset + 1 > size)
+            return false;
+        const size_t len = data[offset++];
+        if (len > max_size || offset + len > size)
+            return false;
+        out.assign(reinterpret_cast<const char*>(data + offset), len);
+        offset += len;
+        return true;
+    };
+
+    std::string proto;
+    std::string channel;
+    std::string host;
+    if (!read_string(kMaxConnectProtoSize, proto) ||
+        !read_string(kMaxChannelNameSize, channel) ||
+        !read_string(kMaxConnectHostSize, host))
+        return false;
+
+    if (proto.empty() || host.empty() || offset + 2 > size)
+        return false;
+
+    const uint16_t port = Load16Be(data + offset);
+    offset += 2;
+
+    std::string source;
+    if (version >= 2) {
+        if (!read_string(kMaxConnectSourceSize, source))
+            return false;
+    }
+
+    if (port == 0 || offset != size)
+        return false;
+
+    request.proto = proto;
+    request.channel_name = channel;
+    request.host = host;
+    request.port = port;
+    request.source = source;
+    return true;
+}
 bool EncodeClientBindConfig(const std::vector<ClientBindEndpoint> &endpoints,
                             std::vector<uint8_t> &payload)
 {
@@ -199,6 +276,9 @@ bool TunnelHandshake::Init(const std::string &passphrase,
         return false;
 
     if ((flags & ~kClientFlagMask) != 0)
+        return false;
+
+    if ((flags & kClientFlagControl) != 0 && (flags & kClientFlagPresence) != 0)
         return false;
 
     if (client_id.empty()) {

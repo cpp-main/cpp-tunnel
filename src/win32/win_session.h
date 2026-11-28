@@ -25,6 +25,8 @@ class Session {
   public:
     Session(SOCKET local_socket, const std::vector<sockaddr_in> &servers,
             const std::string &key, const std::string &client_id,
+            const std::string &channel_name, const std::string &proto,
+            const std::string &remote_host, uint16_t remote_port,
             int timeout_seconds, int id);
     ~Session();
 
@@ -33,6 +35,7 @@ class Session {
   private:
     bool ConnectTunnel();
     bool Handshake();
+    bool SendConnectRequest();
     static DWORD WINAPI PumpThreadProc(LPVOID param);
     void PumpLocalToTunnel();
     void PumpTunnelToLocal();
@@ -45,6 +48,11 @@ class Session {
     SOCKET tunnel_socket_ = INVALID_SOCKET;
     std::vector<sockaddr_in> servers_;
     std::string key_;
+    std::string channel_name_;
+    std::string proto_;
+    std::string remote_host_;
+    uint16_t remote_port_ = 0;
+    bool has_remote_target_ = false;
     int timeout_seconds_;
     int id_;
 

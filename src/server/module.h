@@ -27,6 +27,7 @@ namespace server {
 
 struct ClientCredential {
     std::string id;
+    std::string name;   //!< Web 展示名称，默认与 id 相同
     std::string key;
     bool binds_set = false;
     std::vector<ClientBindEndpoint> binds;
@@ -43,9 +44,12 @@ struct ServerConfig {
     std::vector<ClientCredential> clients;  //!< v2 每 client 独立密钥
     std::vector<ClientBindEndpoint> client_binds = {{"127.0.0.1", 1080}};
     std::string web_bind = "127.0.0.1:8080";     //!< Web 监控绑定，空表示关闭
+    std::string web_username = "admin";
+    std::string web_password;                    //!< 空表示不启用登录
     int timeout_seconds = 10;
 
     const std::string* FindClientKey(const std::string &client_id) const;
+    std::string FindClientName(const std::string &client_id) const;
     bool GetClientBinds(const std::string &client_id,
                         std::vector<ClientBindEndpoint> &binds) const;
 };
@@ -77,6 +81,7 @@ class Module : public tbox::main::Module,
     bool initWeb();
     void startMetrics();
     void onMetricsTimer();
+    bool checkWebAuth(const tbox::http::server::ContextSptr &ctx) const;
     void onHttpRequest(tbox::http::server::ContextSptr ctx);
     std::string buildStatsJson();
 
@@ -87,6 +92,7 @@ class Module : public tbox::main::Module,
     ServerConfig config_;
     tbox::http::server::Server *web_server_ = nullptr;
     tbox::event::TimerEvent *metrics_timer_ = nullptr;
+    std::string web_auth_value_;   //!< "Basic base64(username:password)"，空表示不鉴权
     uint64_t cumulative_up_bytes_ = 0;
     uint64_t cumulative_down_bytes_ = 0;
 };

@@ -1,7 +1,7 @@
 #include "module.h"
 
-#include <chrono>
 #include <functional>
+#include <set>
 
 #include <tbox/base/defines.h>
 #include <tbox/base/json.hpp>
@@ -68,22 +68,64 @@ bool InitDns(const tbox::Json &js, tbox::dns::Dns &dns)
     return dns.initialize(cfg);
 }
 
+bool ParseChannel(const tbox::Json &item, size_t index, ChannelConfig &channel)
+{
+    if (!item.is_object()) {
+        LogErr("channels[%u] is not an object", static_cast<unsigned int>(index));
+        return false;
+    }
+
+    tbox::util::json::GetField(item, "name", channel.name);
+    tbox::util::json::GetField(item, "proto", channel.proto);
+    std::string local;
+    std::string remote;
+    tbox::util::json::GetField(item, "local", local);
+    tbox::util::json::GetField(item, "remote", remote);
+
+    channel.name = TrimWhitespace(channel.name);
+    channel.proto = TrimWhitespace(channel.proto);
+
+    if (channel.name.empty())
+        channel.name = "channel" + std::to_string(index + 1);
+    if (!IsValidClientId(channel.name)) {
+        LogErr("channels[%u] has invalid name", static_cast<unsigned int>(index));
+        return false;
+    }
+
+    if (channel.proto.empty())
+        channel.proto = "tcp";
+    if (channel.proto != "tcp" && channel.proto != "udp") {
+        LogErr("channel %s: unsupported proto: %s",
+               channel.name.c_str(), channel.proto.c_str());
+        return false;
+    }
+
+    if (!SplitHostPort(local, channel.local_host, channel.local_port)) {
+        LogErr("channel %s: invalid local address: %s",
+               channel.name.c_str(), local.c_str());
+        return false;
+    }
+
+    if (!SplitHostPort(remote, channel.remote_host, channel.remote_port)) {
+        LogErr("channel %s: invalid remote address: %s",
+               channel.name.c_str(), remote.c_str());
+        return false;
+    }
+
+    return true;
+}
+
 }
 
 Module::Module(tbox::main::Context &ctx)
   : tbox::main::Module("tunnel-client", ctx)
   , dns_(ctx.loop())
-  , bootstrap_retry_timer_(ctx.loop()->newTimerEvent())
 {
-    bootstrap_retry_timer_->initialize(
-        std::chrono::seconds(3), tbox::event::Event::Mode::kOneshot);
-    bootstrap_retry_timer_->setCallback(std::bind(&Module::startBootstrap, this));
 }
 
 Module::~Module()
 {
-    CHECK_DELETE_RESET_OBJ(bootstrap_);
-    CHECK_DELETE_RESET_OBJ(bootstrap_retry_timer_);
+    CHECK_DELETE_RESET_OBJ(presence_);
     cleanupAcceptors();
 }
 
@@ -96,6 +138,7 @@ void Module::onFillDefaultConfig(tbox::Json &js) const
     js["key"] = "";
     js["key_file"] = "";
     js["timeout"] = 10;
+    js["channels"] = tbox::Json::array();
 
     tbox::Json &js_dns = js["dns"];
     FillDnsDefault(js_dns);
@@ -129,6 +172,54 @@ bool Module::loadKey(const tbox::Json &js)
     return true;
 }
 
+bool Module::loadChannels(const tbox::Json &js)
+{
+    config_.channels.clear();
+
+    const auto it = js.find("channels");
+    if (it != js.end()) {
+        if (!it->is_array()) {
+            LogErr("\"channels\" must be an array");
+            return false;
+        }
+
+        size_t index = 0;
+        std::set<std::string> names;
+        for (const auto &item : *it) {
+            ChannelConfig channel;
+            if (!ParseChannel(item, index, channel))
+                return false;
+
+            if (!names.insert(channel.name).second) {
+                LogErr("duplicate channel name: %s", channel.name.c_str());
+                return false;
+            }
+
+            config_.channels.push_back(channel);
+            ++index;
+        }
+    }
+
+    if (config_.channels.empty() && !config_.bind.empty()) {
+        //! 旧配置兼容：bind + server 端 target。
+        ChannelConfig channel;
+        channel.name = "legacy";
+        channel.proto = "tcp";
+        if (!SplitHostPort(config_.bind, channel.local_host, channel.local_port)) {
+            LogErr("invalid legacy \"bind\": %s", config_.bind.c_str());
+            return false;
+        }
+        config_.channels.push_back(channel);
+    }
+
+    if (config_.channels.empty()) {
+        LogErr("no channels configured; add a non-empty \"channels\" array");
+        return false;
+    }
+
+    return true;
+}
+
 bool Module::onInit(const tbox::Json &js)
 {
     tbox::util::json::GetField(js, "bind", config_.bind);
@@ -152,19 +243,25 @@ bool Module::onInit(const tbox::Json &js)
     if (config_.timeout_seconds <= 0)
         config_.timeout_seconds = 10;
 
-    if (!loadKey(js))
+    if (!loadKey(js) || !loadChannels(js))
         return false;
 
-    config_.server_is_ip =
-        tbox::network::IPAddress::FromString(config_.server_host, config_.server_ip);
+    config_.server_is_ip = tbox::network::IPAddress::FromString(config_.server_host, config_.server_ip);
 
-    const std::string auth = config_.client_id.empty()
-                                 ? "shared-key(v1)"
-                                 : "client-id(v2):" + config_.client_id;
-    LogInfo("tunnel client: server=%s:%u, auth=%s, local bind=%s",
+    const std::string auth = config_.client_id.empty() ? "shared-key(v1)" : "client-id(v2):" + config_.client_id;
+    LogInfo("tunnel client: server=%s:%u, auth=%s, channels=%u",
             config_.server_host.c_str(),
             static_cast<unsigned int>(config_.server_port), auth.c_str(),
-            config_.bind.empty() ? "(from server)" : config_.bind.c_str());
+            static_cast<unsigned int>(config_.channels.size()));
+
+    for (const auto &channel : config_.channels) {
+        LogInfo("channel %s: %s:%u -> %s", channel.name.c_str(),
+                channel.local_host.c_str(),
+                static_cast<unsigned int>(channel.local_port),
+                channel.remote_host.empty() ?
+                    "(server legacy target)" :
+                    (channel.remote_host + ":" + std::to_string(channel.remote_port)).c_str());
+    }
 
     if (!InitDns(js, dns_)) {
         LogErr("dns initialize fail");
@@ -176,67 +273,74 @@ bool Module::onInit(const tbox::Json &js)
 
 bool Module::onStart()
 {
-    running_ = true;
-
     if (!config_.client_id.empty()) {
-        LogInfo("waiting for client bind config from server");
-        startBootstrap();
-        return true;
-    }
-
-    std::vector<ClientBindEndpoint> fallback_binds;
-    if (config_.bind.empty()) {
-        fallback_binds.push_back(ClientBindEndpoint{"127.0.0.1", 1080});
+        presence_ = new Presence(ctx(), dns_, config_);
+        presence_->start();
     } else {
-        ClientBindEndpoint endpoint;
-        if (!SplitHostPort(config_.bind, endpoint.host, endpoint.port)) {
-            LogErr("invalid legacy \"bind\": %s", config_.bind.c_str());
-            return false;
-        }
-        fallback_binds.push_back(endpoint);
+        LogWarn("presence connection requires \"client_id\"; skipped");
     }
 
-    if (!startAcceptors(fallback_binds)) {
-        LogErr("start local acceptor fail");
+    if (!startAcceptors()) {
+        LogErr("start local acceptors fail");
         return false;
     }
-
     return true;
 }
 
-bool Module::startAcceptors(const std::vector<ClientBindEndpoint> &binds)
+bool Module::startAcceptors()
 {
     if (acceptor_started_)
         return true;
 
-    if (binds.empty()) {
-        LogErr("no client bind endpoint provided");
-        return false;
-    }
+    cleanupAcceptors();
+    runtimes_.resize(config_.channels.size());
 
-    if (!acceptors_.empty())
-        cleanupAcceptors();
+    for (size_t i = 0; i < config_.channels.size(); ++i) {
+        const auto &channel = config_.channels[i];
+        const std::string text = channel.local_host + ":" + std::to_string(channel.local_port);
 
-    using namespace std::placeholders;
+        if (channel.proto == "tcp") {
+            auto *acceptor = new tbox::network::TcpRawAcceptor(ctx().loop());
+            if (!acceptor->initialize(tbox::network::SockAddr::FromString(text), config_.backlog)) {
+                LogErr("tcp_acceptor initialize fail: %s", text.c_str());
+                delete acceptor;
+                cleanupAcceptors();
+                return false;
+            }
 
-    for (const auto &bind : binds) {
-        const std::string text = bind.host + ":" + std::to_string(bind.port);
-        auto *acceptor = new tbox::network::TcpRawAcceptor(ctx().loop());
-        if (!acceptor->initialize(tbox::network::SockAddr::FromString(text),
-                                  config_.backlog)) {
-            LogErr("tcp_acceptor initialize fail: %s", text.c_str());
-            delete acceptor;
-            cleanupAcceptors();
-            return false;
+            acceptor->setNewConnectionCallback(
+                [this, i](tbox::network::TcpConnection *conn) {
+                    onNewConnection(conn, i);
+                });
+            runtimes_[i].tcp_acceptor = acceptor;
+
+        } else if (channel.proto == "udp") {
+            auto *socket = new tbox::network::UdpSocket(ctx().loop());
+            socket->setReadBufferSize(65536);
+            if (!socket->bind(tbox::network::SockAddr::FromString(text))) {
+                LogErr("udp socket bind fail: %s", text.c_str());
+                delete socket;
+                cleanupAcceptors();
+                return false;
+            }
+
+            socket->setRecvCallback(
+                [this, i](const void *data, size_t size, const tbox::network::SockAddr &peer) {
+                    onUdpDatagram(i, data, size, peer);
+                });
+
+            if (!socket->enable()) {
+                LogErr("udp socket enable fail: %s", text.c_str());
+                delete socket;
+                cleanupAcceptors();
+                return false;
+            }
+            runtimes_[i].udp_socket = socket;
         }
-
-        acceptor->setNewConnectionCallback(
-            std::bind(&Module::onNewConnection, this, _1));
-        acceptors_.push_back(acceptor);
     }
 
-    for (auto *acceptor : acceptors_) {
-        if (!acceptor->start()) {
+    for (auto &runtime : runtimes_) {
+        if (runtime.tcp_acceptor != nullptr && !runtime.tcp_acceptor->start()) {
             LogErr("tcp_acceptor start fail");
             cleanupAcceptors();
             return false;
@@ -245,84 +349,119 @@ bool Module::startAcceptors(const std::vector<ClientBindEndpoint> &binds)
 
     acceptor_started_ = true;
 
-    std::string bind_text;
-    for (const auto &bind : binds) {
-        if (!bind_text.empty())
-            bind_text += ",";
-        bind_text += bind.host + ":" + std::to_string(bind.port);
+    std::string text;
+    for (const auto &channel : config_.channels) {
+        if (!text.empty())
+            text += ",";
+        text += channel.name + "(" + channel.proto + ")=" +
+                channel.local_host + ":" + std::to_string(channel.local_port);
     }
-    LogInfo("tunnel client started, local socks5 proxy: %s", bind_text.c_str());
+    LogInfo("tunnel client started, channels: %s", text.c_str());
     return true;
 }
 
 void Module::cleanupAcceptors()
 {
-    for (auto *acceptor : acceptors_) {
-        if (acceptor == nullptr)
-            continue;
-        acceptor->stop();
-        acceptor->cleanup();
-        delete acceptor;
+    for (auto &runtime : runtimes_) {
+        for (auto &item : runtime.udp_sessions) {
+            if (item.second != nullptr) {
+                item.second->stop();
+                delete item.second;
+            }
+        }
+        runtime.udp_sessions.clear();
+
+        if (runtime.tcp_acceptor != nullptr) {
+            runtime.tcp_acceptor->stop();
+            runtime.tcp_acceptor->cleanup();
+            delete runtime.tcp_acceptor;
+            runtime.tcp_acceptor = nullptr;
+        }
+
+        if (runtime.udp_socket != nullptr) {
+            runtime.udp_socket->disable();
+            delete runtime.udp_socket;
+            runtime.udp_socket = nullptr;
+        }
     }
-    acceptors_.clear();
+    runtimes_.clear();
     acceptor_started_ = false;
 }
 
-void Module::startBootstrap()
+void Module::onUdpDatagram(size_t channel_index, const void *data, size_t size,
+                           const tbox::network::SockAddr &peer)
 {
-    if (!running_ || acceptor_started_ || bootstrap_ != nullptr)
+    LogDbg("udp datagram: channel=%u, size=%u, from=%s",
+           static_cast<unsigned int>(channel_index),
+           static_cast<unsigned int>(size), peer.toString().c_str());
+
+    if (channel_index >= runtimes_.size() ||
+        channel_index >= config_.channels.size() ||
+        runtimes_[channel_index].udp_socket == nullptr)
         return;
 
-    bootstrap_ = new Bootstrap(ctx(), *this);
-    bootstrap_->start();
-}
+    const auto &channel = config_.channels[channel_index];
+    const std::string key = peer.toString();
+    auto &sessions = runtimes_[channel_index].udp_sessions;
 
-void Module::scheduleBootstrapRetry()
-{
-    if (!running_ || acceptor_started_)
-        return;
+    auto it = sessions.find(key);
+    if (it == sessions.end()) {
+        if (sessions.size() >= 1024)
+            return;
 
-    LogWarn("cannot obtain client config from server; retry in 3s");
-    bootstrap_retry_timer_->enable();
-}
-
-void Module::onBootstrapFinished(bool ok,
-                                 const std::vector<ClientBindEndpoint> &binds)
-{
-    if (bootstrap_ != nullptr) {
-        auto *tobe_delete = bootstrap_;
-        bootstrap_ = nullptr;
-        ctx().loop()->runNext([tobe_delete] { delete tobe_delete; });
+        const tbox::network::SockAddr peer_copy = peer;
+        auto *session = new UdpRelaySession(
+            ctx(), *this, channel_index, channel.name, channel.proto,
+            channel.remote_host, channel.remote_port, key,
+            [this, channel_index, peer_copy](const void *data_ptr, size_t data_size) {
+                if (channel_index < runtimes_.size() &&
+                    runtimes_[channel_index].udp_socket != nullptr) {
+                    runtimes_[channel_index].udp_socket->send(data_ptr, data_size, peer_copy);
+                }
+            });
+        sessions[key] = session;
+        session->start();
+        it = sessions.find(key);
+        if (it == sessions.end())
+            return;
     }
 
-    if (!running_)
-        return;
+    it->second->sendDatagram(data, size);
+}
 
-    if (!ok) {
-        scheduleBootstrapRetry();
-        return;
+void Module::onUdpRelayClosed(size_t channel_index, const std::string &peer_key, UdpRelaySession *session)
+{
+    if (channel_index < runtimes_.size()) {
+        auto &sessions = runtimes_[channel_index].udp_sessions;
+        auto it = sessions.find(peer_key);
+        if (it != sessions.end() && it->second == session)
+            sessions.erase(it);
     }
 
-    if (!startAcceptors(binds))
-        scheduleBootstrapRetry();
+    ctx().loop()->runNext([session] { delete session; });
 }
 
 void Module::onStop()
 {
-    running_ = false;
-
-    if (bootstrap_retry_timer_ != nullptr)
-        bootstrap_retry_timer_->disable();
-
-    if (bootstrap_ != nullptr) {
-        bootstrap_->stop();
-        CHECK_DELETE_RESET_OBJ(bootstrap_);
+    if (presence_ != nullptr) {
+        presence_->stop();
+        CHECK_DELETE_RESET_OBJ(presence_);
     }
 
     if (acceptor_started_) {
-        for (auto *acceptor : acceptors_) {
-            if (acceptor != nullptr)
-                acceptor->stop();
+        for (auto &runtime : runtimes_) {
+            if (runtime.tcp_acceptor != nullptr)
+                runtime.tcp_acceptor->stop();
+            if (runtime.udp_socket != nullptr)
+                runtime.udp_socket->disable();
+
+            for (auto &item : runtime.udp_sessions) {
+                if (item.second != nullptr) {
+                    item.second->stop();
+                    delete item.second;
+                }
+            }
+            runtime.udp_sessions.clear();
         }
         acceptor_started_ = false;
     }
@@ -342,19 +481,31 @@ void Module::onCleanup()
 void Module::toJson(tbox::Json &js) const
 {
     tbox::main::Module::toJson(js);
-    js["bind"] = config_.bind;
     js["server"] = config_.server_host + ":" + std::to_string(config_.server_port);
     js["client_id"] = config_.client_id;
     js["timeout"] = config_.timeout_seconds;
     js["has_key"] = !config_.key.empty();
-    js["acceptor_count"] = acceptors_.size();
+    js["channel_count"] = config_.channels.size();
     js["acceptor_started"] = acceptor_started_;
+    size_t udp_sessions = 0;
+    for (const auto &runtime : runtimes_)
+        udp_sessions += runtime.udp_sessions.size();
+    js["udp_session_count"] = udp_sessions;
 }
 
-void Module::onNewConnection(tbox::network::TcpConnection *new_conn)
+void Module::onNewConnection(tbox::network::TcpConnection *new_conn,
+                             size_t channel_index)
 {
+    if (channel_index >= config_.channels.size()) {
+        new_conn->disconnect();
+        return;
+    }
+
+    const auto &channel = config_.channels[channel_index];
     auto new_token = session_cabinet_.alloc();
-    auto new_session = new Session(ctx(), *this, new_token, new_conn);
+    auto new_session = new Session(ctx(), *this, new_token, new_conn,
+                                   channel.name, channel.proto,
+                                   channel.remote_host, channel.remote_port);
     session_cabinet_.update(new_token, new_session);
     LogDbg("session number: %u", session_cabinet_.size());
     new_session->start();

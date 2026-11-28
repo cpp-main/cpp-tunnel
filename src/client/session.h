@@ -32,7 +32,9 @@ class Session {
 
   public:
     Session(tbox::main::Context &ctx, Parent &parent,
-            Token token, tbox::network::TcpConnection *local_conn);
+            Token token, tbox::network::TcpConnection *local_conn,
+            const std::string &channel_name, const std::string &proto,
+            const std::string &remote_host, uint16_t remote_port);
     virtual ~Session();
 
     void start();
@@ -65,6 +67,7 @@ class Session {
 
     void processHandshake();
     bool setupCiphers();
+    bool sendConnectRequest();
     void processRecords();
     void sendPlainToTunnel(const uint8_t *data, size_t size);
     void flushPendingPlain();
@@ -82,6 +85,12 @@ class Session {
     tbox::event::TimerEvent *close_timer_;
 
     State state_ = State::kIdle;
+
+    std::string channel_name_;
+    std::string remote_proto_;
+    std::string remote_host_;
+    uint16_t remote_port_ = 0;
+    bool has_remote_target_ = false;
 
     TunnelHandshake handshake_;
     TunnelCipher send_cipher_;

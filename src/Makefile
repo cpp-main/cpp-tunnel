@@ -13,18 +13,19 @@ COMMON_OBJECTS = \
 
 CLIENT_OBJECTS = \
 	app_client.o \
-	client/bootstrap.o \
 	client/create.o \
 	client/module.o \
+	client/presence.o \
 	client/session.o \
+	client/udp_relay.o \
 	$(COMMON_OBJECTS)
 
 SERVER_OBJECTS = \
 	app_server.o \
 	server/create.o \
+	server/dashboard.o \
 	server/module.o \
 	server/session.o \
-	server/socks5_inspector.o \
 	$(COMMON_OBJECTS)
 
 OPT ?= -O2

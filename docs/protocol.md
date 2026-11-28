@@ -61,7 +61,7 @@ v2（`24 + id_len` 字节）：
 | magic | 4 | `CPTN` |
 | version | 1 | `0x02` |
 | type | 1 | `0x01` |
-| flags | 1 | bit0=control；其它位保留，必须为 0 |
+| flags | 1 | bit0=control，bit1=presence；其它位必须为 0，两位不能同时置位 |
 | id_len | 1 | `1..64` |
 | client_nonce | 16 | 客户端安全随机数 |
 | client_id | id_len | 客户端标识，明文 |
@@ -69,7 +69,8 @@ v2（`24 + id_len` 字节）：
 `flags`：
 
 - `0x00`：普通数据会话。
-- `0x01`：control 会话。server 认证后不连接 `cpp-socks5`，而是下发 client 监听地址配置，然后关闭连接。
+- `0x01`：旧版 control 会话。当前 client 已不再使用；server 保留兼容，会下发监听地址配置后关闭连接。
+- `0x02`：presence 在线会话。client 启动即建立，server 认证后不连接 target、不接收业务 Data，只保持连接用于在线状态展示；client 每 10 秒发送加密 Ping，断线后每 3 秒重连。
 
 服务端先读取 version、flags 与 id_len，再按 id 查找密钥：
 
@@ -157,7 +158,7 @@ s2c_nonce_prefix = s2c_out[32..43]
 
 ```text
 record_plain[0]     = type            (1 字节)
-record_plain[1..]   = payload         (0..16384 字节)
+record_plain[1..]   = payload         (0..65535 字节)
 
 cipher_size = 1 + payload_size + 16
 wire        = cipher_size:uint32_be || ciphertext(cipher_size)
@@ -167,20 +168,51 @@ wire        = cipher_size:uint32_be || ciphertext(cipher_size)
 - 每个方向维护独立的 64 位序列号，从 0 开始，每成功加密/解密一条记录加 1。
 - 12 字节 nonce = `nonce_prefix`，随后把最后 8 字节按大端与序列号异或。
 - AEAD AAD 为 12 字节：`cipher_size:uint32_be || sequence:uint64_be`。
-- 接收端必须校验 `cipher_size` 范围：`17 <= cipher_size <= 16401`，并在密文完整到达后再解密。
+- 接收端必须校验 `cipher_size` 范围：`17 <= cipher_size <= 65552`，并在密文完整到达后再解密。
 - 任意认证失败、长度非法或序列号耗尽都视为致命错误，关闭双方连接。
 
 记录类型：
 
 | 值 | 名称 | 说明 |
 |---:|---|---|
-| `0x01` | Data | 透传的业务字节 |
+| `0x01` | Data | 透传业务字节；UDP 会话中一条记录承载一个数据报 |
 | `0x02` | Close | 对端正常关闭；payload 为空 |
-| `0x03` | Config | control 会话下发的 client 监听地址配置 |
+| `0x03` | Config | 旧版 control 会话的监听配置（当前 client 不使用） |
+| `0x04` | Connect | 数据会话的建连请求，携带 channel/proto/remote |
+| `0x05` | Ping | presence 心跳；payload 为空 |
+| `0x06` | Pong | 预留心跳响应 |
 
-### 5.1 Config 记录
+### 5.1 Connect 记录
 
-仅 control 会话使用。payload：
+数据会话在握手完成后、发送业务 Data 之前，必须先发送一条 Connect 记录：
+
+```text
+version     : uint8  = 2（新客户端；1 为旧格式，无 source）
+proto_len   : uint8
+proto       : proto_len 字节，目前为 "tcp" 或 "udp"
+name_len    : uint8
+name        : name_len 字节，通道名
+host_len    : uint8
+host        : host_len 字节
+port        : uint16_be
+source_len  : uint8
+source      : source_len 字节，浏览器/本地应用访问 client 的地址
+```
+
+`source` 例如 `127.0.0.1:54321`，仅用于 Web 展示；旧版格式没有该字段，server 显示 `-`。
+
+server 校验后按 `proto` 处理：
+
+- `tcp`：连接 `host:port`，后续 Data 记录是双向 TCP 字节流。
+- `udp`：建立连接到 `host:port` 的 UDP socket；后续每条 Data 记录是一个独立 UDP 数据报，server 收到的 UDP 回复也逐条封装成 Data 记录返回。
+
+`remote` 完全由已认证的 client 指定。server 会按自己的网络权限连接该地址，因此服务器管理员必须信任所有持有有效 PSK 的 client；否则存在被用作内网转发/SSRF 跳板的风险。
+
+为兼容旧版 client，server 在未收到 Connect 而先收到 Data 时，会回退到服务端配置的 `target`（TCP）。
+
+### 5.2 Config 记录（旧版兼容）
+
+仅旧版 control 会话使用。payload：
 
 ```text
 config_version : uint8  = 1
@@ -191,20 +223,24 @@ repeat count:
     port       : uint16_be
 ```
 
-client 收到后为每个 `host:port` 创建监听器，多个地址同时生效。未知版本、数量越界或尾部多余字节都视为配置错误。server 发送 Config 后紧接着发送 Close 并关闭 control 连接。
+当前 client 已改为从本地 `channels` 配置监听地址，不再请求 Config 记录；server 保留解析代码用于兼容旧版本。
 
 ## 6. 连接关闭
 
-- 业务数据切分为不超过 16 KiB 的记录。
-- 本地连接 EOF 时，发送 `Close` 记录，并等待 TCP 发送队列排空后关闭 tunnel。
-- 收到 `Close` 记录时关闭对应的本地/上游连接。
-- 没有实现半关闭（TCP half-close）与 UDP ASSOCIATE；与浏览器代理和 `cpp-socks5` 的 CONNECT 场景一致。
+- TCP Data 记录可按任意边界切分，单条 payload 最大 65535 字节。
+- UDP Data 记录必须一条对应一个数据报，单个数据报最大 65507 字节。
+- 本地 TCP 连接 EOF 或 UDP 流空闲超时后，发送 Close 并关闭 tunnel。
+- UDP 客户端按本地源地址维护独立 tunnel；空闲 60 秒回收，下一次数据报重新建连。
+- 收到 Close 记录时关闭对应的本地/上游连接。
+- 没有实现 TCP half-close。
 
 ## 7. 超时
 
-- 握手、连接 tunnel server、连接 `cpp-socks5` 使用配置项 `timeout`，默认 10 秒。
+- 握手、连接 tunnel server、DNS 解析使用配置项 `timeout`，默认 10 秒。
 - 关闭时的发送队列排空最多等待 1 秒，避免异常对端导致会话悬挂。
-- 加密记录阶段不设置固定空闲超时，以免误断长时间保持的 HTTP 连接。
+- UDP 流空闲 60 秒后关闭。
+- presence 连接由心跳保活：client 每 10 秒发送 Ping，server 30 秒未收到任何合法记录即判定离线；断线后 client 每 3 秒重连。
+- TCP 加密记录阶段不设置固定空闲超时，以免误断长时间保持的 HTTP 连接。
 
 ## 8. 安全属性与边界
 
@@ -216,11 +252,13 @@ client 收到后为每个 `host:port` 创建监听器，多个地址同时生效
 - 抗篡改：每条记录都经过 Poly1305 认证，长度头也作为 AAD 被认证。
 - 抗重放：每次握手使用双方随机 nonce；每个记录使用唯一序列号派生 nonce。
 - v2 的 client_id 被纳入 proof transcript，不能在握手后被替换。
+- 所有 Data/Connect 记录都受 AEAD 保护；server 只接受已认证 client 的 Connect 目标。
 
 未提供：
 
 - `client_id` 保密性。它明文传输，仅作为密钥选择标识，不应包含密码等敏感信息。
 - 防 ID 枚举。未知 client_id 会直接断开；若 ID 本身敏感，需要额外设计。
+- 对 client 指定 remote 目标的网络访问控制。已认证 client 可以让 server 连接其可达的任意 TCP/UDP 地址；请只向可信 client 发放密钥，并配合服务器防火墙/网络策略。
 - 前向保密（PSK 泄漏后，历史密文可能被解密）。若要前向保密，需要在握手中加入临时 DH/ECDH。
 - 流量填充。记录长度和连接时间仍可被观察。
 - 抗主动阻断/流量伪装。协议不是 TLS，无法对抗基于流量特征的主动审查。

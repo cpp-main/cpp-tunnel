@@ -7,8 +7,9 @@ CXX := x86_64-w64-mingw32-g++
 TARGET = cpp-tunnel-client.exe
 SOURCES = \
 	client_main.cpp \
-	win_bootstrap.cpp \
+	win_presence.cpp \
 	win_session.cpp \
+	win_udp_relay.cpp \
 	win_config.cpp \
 	../common/crypto.cpp \
 	../common/protocol.cpp \

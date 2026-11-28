@@ -23,7 +23,7 @@ std::string GetAppBuildTime()
 void GetAppVersion(int &major, int &minor, int &rev, int &build)
 {
     major = 0;
-    minor = 3;
+    minor = 8;
     rev = 0;
     build = 0;
 }

@@ -8,6 +8,7 @@ src/cpp-tunnel-server
 src/crypto_test
 src/win32/cpp-tunnel-client.exe
 src/win32/*.o
+my*
 
 # editor / OS
 .vscode/
