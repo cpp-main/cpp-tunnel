@@ -31,10 +31,10 @@ SERVER_OBJECTS = \
 	server/session.o \
 	$(COMMON_OBJECTS)
 
-OPT ?= -O2
+OPT ?= -O2 -g -fno-omit-frame-pointer
 CXXFLAGS := -std=c++11 -Wall -Wextra $(OPT) -I. -I$(TBOX_STAGING)/include \
 	-DLOG_MODULE_ID='"cpp-tunnel"' -MMD -MP
-LDFLAGS := -L$(TBOX_STAGING)/lib
+LDFLAGS := -L$(TBOX_STAGING)/lib -rdynamic
 
 LIBS := \
 	-ltbox_dns \
