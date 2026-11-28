@@ -1,0 +1,16 @@
+# build outputs
+src/*.o
+src/*/*.o
+src/*.d
+src/*/*.d
+src/cpp-tunnel-client
+src/cpp-tunnel-server
+src/crypto_test
+src/win32/cpp-tunnel-client.exe
+src/win32/*.o
+
+# editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
