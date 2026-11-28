@@ -27,7 +27,9 @@ class Session {
             const std::string &key, const std::string &client_id,
             const std::string &channel_name, const std::string &proto,
             const std::string &remote_host, uint16_t remote_port,
-            int timeout_seconds, int id);
+            int timeout_seconds, int id,
+            uint8_t direction = kConnectDirectionForward,
+            uint32_t reverse_id = 0);
     ~Session();
 
     void Run();
@@ -53,6 +55,8 @@ class Session {
     std::string remote_host_;
     uint16_t remote_port_ = 0;
     bool has_remote_target_ = false;
+    uint8_t direction_ = kConnectDirectionForward;
+    uint32_t reverse_id_ = 0;
     int timeout_seconds_;
     int id_;
 

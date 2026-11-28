@@ -24,7 +24,8 @@ using namespace tbox;
 Session::Session(main::Context &ctx, Parent &parent,
                  Token token, network::TcpConnection *local_conn,
                  const std::string &channel_name, const std::string &proto,
-                 const std::string &remote_host, uint16_t remote_port)
+                 const std::string &remote_host, uint16_t remote_port,
+                 uint8_t direction, uint32_t reverse_id)
   : ctx_(ctx)
   , parent_(parent)
   , token_(token)
@@ -32,6 +33,8 @@ Session::Session(main::Context &ctx, Parent &parent,
   , timeout_timer_(ctx.loop()->newTimerEvent())
   , close_timer_(ctx.loop()->newTimerEvent())
   , channel_name_(channel_name)
+  , direction_(direction)
+  , reverse_id_(reverse_id)
   , remote_proto_(proto)
   , remote_host_(remote_host)
   , remote_port_(remote_port)
@@ -335,6 +338,8 @@ bool Session::sendConnectRequest()
     request.proto = remote_proto_.empty() ? "tcp" : remote_proto_;
     request.host = remote_host_;
     request.port = remote_port_;
+    request.direction = direction_;
+    request.reverse_id = reverse_id_;
     if (local_conn_ != nullptr)
         request.source = local_conn_->peerAddr().toString();
 

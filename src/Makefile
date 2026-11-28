@@ -16,6 +16,8 @@ CLIENT_OBJECTS = \
 	client/create.o \
 	client/module.o \
 	client/presence.o \
+	client/reverse_tcp_starter.o \
+	client/reverse_udp.o \
 	client/session.o \
 	client/udp_relay.o \
 	$(COMMON_OBJECTS)
@@ -25,6 +27,7 @@ SERVER_OBJECTS = \
 	server/create.o \
 	server/dashboard.o \
 	server/module.o \
+	server/reverse_manager.o \
 	server/session.o \
 	$(COMMON_OBJECTS)
 

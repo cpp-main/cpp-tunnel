@@ -2,6 +2,7 @@
 #define CPP_TUNNEL_CLIENT_PRESENCE_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -22,8 +23,10 @@ struct ClientConfig;
 //! 常驻在线连接：client 启动即连接 server，断线自动重连；不承载业务数据。
 class Presence {
   public:
-    Presence(tbox::main::Context &ctx, tbox::dns::Dns &dns,
-             const ClientConfig &config);
+    using ReverseOpenCallback = std::function<void(const std::string&, uint32_t)>;
+
+    Presence(tbox::main::Context &ctx, tbox::dns::Dns &dns, const ClientConfig &config,
+             ReverseOpenCallback on_reverse_open = ReverseOpenCallback());
     ~Presence();
 
     void start();
@@ -51,6 +54,8 @@ class Presence {
     void onRetry();
     void onHeartbeat();
     bool sendPing();
+    bool sendReverseRegistrations();
+    void processRecords();
     void scheduleRetry();
     void resetConnector();
 
@@ -67,6 +72,9 @@ class Presence {
     State state_ = State::kIdle;
     TunnelHandshake handshake_;
     TunnelCipher send_cipher_;
+    TunnelCipher recv_cipher_;
+    RecordDecoder decoder_;
+    ReverseOpenCallback on_reverse_open_;
     tbox::dns::Dns::Token dns_token_;
     std::vector<tbox::network::IPAddress> server_ip_vec_;
     size_t server_ip_index_ = 0;

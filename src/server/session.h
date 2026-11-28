@@ -21,6 +21,7 @@ namespace cpp_tunnel {
 namespace server {
 
 struct ServerConfig;
+class ReverseManager;
 
 struct SessionStats {
     std::string client_id;
@@ -31,6 +32,7 @@ struct SessionStats {
     std::string source;
     std::string remote;
     std::string proto;
+    std::string direction;
     std::string state;
     uint8_t protocol_version = 0;
     bool control = false;
@@ -51,6 +53,9 @@ class Session {
         virtual tbox::dns::Dns& dns() = 0;
         virtual void onSessionClosed(Token token) = 0;
         virtual const ServerConfig& config() const = 0;
+        virtual ReverseManager& reverseManager() = 0;
+        virtual void onReverseSessionAttached(uint32_t reverse_id, Token token) = 0;
+        virtual void onReverseSessionClosed(uint32_t reverse_id, Token token) = 0;
     };
 
   public:
@@ -64,6 +69,11 @@ class Session {
     void UpdateRates();
     void FillStats(SessionStats &stats) const;
     bool IsControlSession() const { return handshake_.IsControl(); }
+    bool IsPresence() const { return presence_; }
+    bool sendReverseOpen(uint32_t reverse_id, const std::string &channel);
+    bool sendReverseBindResult(const std::string &channel, bool success,
+                               const std::string &error);
+    void close();
 
   private:
     enum class State {
@@ -102,6 +112,7 @@ class Session {
     void onTargetReceived(tbox::network::Buffer &buff);
 
     void processRecords();
+    bool handleReverseConnect(const ConnectRequest &request);
     void sendPlainToClient(uint8_t type, const uint8_t *data, size_t size);
     void flushPendingTarget();
     void sendControlConfig();
@@ -130,6 +141,7 @@ class Session {
     RecordDecoder decoder_;
     bool ciphers_ready_ = false;
     bool presence_ = false;
+    bool udp_socket_owned_ = true;
 
     tbox::network::TcpConnector *target_ctor_ = nullptr;
     tbox::network::TcpConnection *target_conn_ = nullptr;
@@ -149,6 +161,10 @@ class Session {
     std::string channel_name_;
     std::string source_addr_;
     std::string remote_target_;
+    bool reverse_ = false;
+    uint32_t reverse_id_ = 0;
+    tbox::network::UdpSocket *reverse_udp_socket_ = nullptr;
+    tbox::network::SockAddr reverse_udp_user_;
 
     std::vector<uint8_t> handshake_buffer_;
     std::vector<uint8_t> pending_target_;

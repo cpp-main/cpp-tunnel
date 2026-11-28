@@ -11,6 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(cpp-tunnel-client
     client_main.cpp
     win_presence.cpp
+    win_reverse_udp.cpp
     win_session.cpp
     win_udp_relay.cpp
     win_config.cpp

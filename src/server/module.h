@@ -1,6 +1,7 @@
 #ifndef CPP_TUNNEL_SERVER_MODULE_H
 #define CPP_TUNNEL_SERVER_MODULE_H
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include <tbox/network/ip_address.h>
 #include <tbox/network/tcp_raw_acceptor.h>
 
+#include "reverse_manager.h"
 #include "session.h"
 
 namespace tbox {
@@ -74,11 +76,17 @@ class Module : public tbox::main::Module,
     virtual void onSessionClosed(Session::Token token) override;
     virtual tbox::dns::Dns& dns() override { return dns_; }
     virtual const ServerConfig& config() const override { return config_; }
+    virtual ReverseManager& reverseManager() override { return *reverse_manager_; }
+    virtual void onReverseSessionAttached(uint32_t reverse_id, Session::Token token) override;
+    virtual void onReverseSessionClosed(uint32_t reverse_id, Session::Token token) override;
 
   private:
     bool loadKey(const tbox::Json &js);
     bool loadClients(const tbox::Json &js);
     bool initWeb();
+    void sendReverseOpen(Session::Token token, uint32_t reverse_id,
+                         const std::string &channel);
+    void closeReverseSession(uint32_t reverse_id);
     void startMetrics();
     void onMetricsTimer();
     bool checkWebAuth(const tbox::http::server::ContextSptr &ctx) const;
@@ -92,6 +100,8 @@ class Module : public tbox::main::Module,
     ServerConfig config_;
     tbox::http::server::Server *web_server_ = nullptr;
     tbox::event::TimerEvent *metrics_timer_ = nullptr;
+    ReverseManager *reverse_manager_ = nullptr;
+    std::map<uint32_t, Session::Token> reverse_session_tokens_;
     std::string web_auth_value_;   //!< "Basic base64(username:password)"，空表示不鉴权
     uint64_t cumulative_up_bytes_ = 0;
     uint64_t cumulative_down_bytes_ = 0;

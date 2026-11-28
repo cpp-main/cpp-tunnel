@@ -8,6 +8,7 @@
 #include <tbox/network/sockaddr.h>
 
 #include "module.h"
+#include "reverse_manager.h"
 
 namespace cpp_tunnel {
 namespace server {
@@ -55,7 +56,8 @@ Session::~Session()
 {
     CHECK_DELETE_RESET_OBJ(target_ctor_);
     CHECK_DELETE_RESET_OBJ(target_conn_);
-    CHECK_DELETE_RESET_OBJ(udp_socket_);
+    if (udp_socket_owned_)
+        CHECK_DELETE_RESET_OBJ(udp_socket_);
     CHECK_DELETE_RESET_OBJ(client_conn_);
     CHECK_DELETE_RESET_OBJ(timeout_timer_);
     CHECK_DELETE_RESET_OBJ(close_timer_);
@@ -83,6 +85,13 @@ void Session::stop()
     timeout_timer_->disable();
     close_timer_->disable();
     presence_timer_->disable();
+
+    if (reverse_) {
+        parent_.reverseManager().Detach(reverse_id_);
+        parent_.onReverseSessionClosed(reverse_id_, token_);
+        reverse_ = false;
+        reverse_udp_socket_ = nullptr;
+    }
 
     if (dns_token_) {
         parent_.dns().cancel(dns_token_);
@@ -532,6 +541,99 @@ void Session::onTargetReceived(network::Buffer &buff)
     buff.hasReadAll();
 }
 
+bool Session::handleReverseConnect(const ConnectRequest &request)
+{
+    if (request.reverse_id == 0 ||
+        (request.proto != "tcp" && request.proto != "udp")) {
+        LogNotice("[%u] invalid reverse connect request", token_.id());
+        endSession();
+        return false;
+    }
+
+    channel_name_ = request.channel_name;
+    proto_ = request.proto;
+    is_udp_ = (proto_ == "udp");
+    reverse_id_ = request.reverse_id;
+
+    if (is_udp_) {
+        network::UdpSocket *udp_socket = nullptr;
+        network::SockAddr user_addr;
+        std::vector<std::vector<uint8_t>> initial;
+        std::string bind_text;
+        std::string error;
+
+        if (!parent_.reverseManager().TakeUdp(
+                handshake_.ClientId(), reverse_id_, channel_name_, proto_,
+                udp_socket, user_addr, initial, bind_text, error)) {
+            LogNotice("[%u] take reverse udp fail: %s", token_.id(), error.c_str());
+            endSession();
+            return false;
+        }
+
+        reverse_ = true;
+        remote_target_ = bind_text;
+        source_addr_ = user_addr.toString();
+        udp_socket_ = udp_socket;
+        udp_socket_owned_ = false;
+        reverse_udp_socket_ = udp_socket;
+        reverse_udp_user_ = user_addr;
+        state_ = State::kEstablished;
+        timeout_timer_->disable();
+        parent_.onReverseSessionAttached(reverse_id_, token_);
+        parent_.reverseManager().AttachUdp(
+            reverse_id_, [this](const void *data, size_t size) {
+                total_down_bytes_ += size;
+                sendPlainToClient(kRecordData, static_cast<const uint8_t*>(data), size);
+            });
+
+        for (const auto &datagram : initial) {
+            total_down_bytes_ += datagram.size();
+            sendPlainToClient(kRecordData, datagram.data(), datagram.size());
+            if (state_ == State::kTerm)
+                return false;
+        }
+
+        LogInfo("[%u] reverse udp established: channel=%s, bind=%s, user=%s",
+                token_.id(), channel_name_.c_str(), bind_text.c_str(),
+                source_addr_.c_str());
+        return true;
+    }
+
+    network::TcpConnection *user_conn = nullptr;
+    std::vector<uint8_t> initial;
+    std::string bind_text;
+    std::string error;
+    if (!parent_.reverseManager().TakeTcp(
+            handshake_.ClientId(), reverse_id_, channel_name_, proto_,
+            user_conn, initial, bind_text, error)) {
+        LogNotice("[%u] take reverse tcp fail: %s", token_.id(), error.c_str());
+        endSession();
+        return false;
+    }
+
+    reverse_ = true;
+    target_conn_ = user_conn;
+    target_conn_->setDisconnectedCallback(std::bind(&Session::onTargetDisconnected, this));
+    target_conn_->setReceiveCallback(std::bind(&Session::onTargetReceived, this, _1), 0);
+    remote_target_ = bind_text;
+    source_addr_ = user_conn->peerAddr().toString();
+    state_ = State::kEstablished;
+    timeout_timer_->disable();
+    parent_.onReverseSessionAttached(reverse_id_, token_);
+
+    if (!initial.empty()) {
+        total_down_bytes_ += initial.size();
+        sendPlainToClient(kRecordData, initial.data(), initial.size());
+        if (state_ == State::kTerm)
+            return false;
+    }
+
+    LogInfo("[%u] reverse tcp established: channel=%s, bind=%s, user=%s",
+            token_.id(), channel_name_.c_str(), bind_text.c_str(),
+            source_addr_.c_str());
+    return true;
+}
+
 void Session::processRecords()
 {
     for (;;) {
@@ -566,7 +668,12 @@ void Session::processRecords()
                        token_.id(), channel_name_.c_str(), proto_.c_str(),
                        request.host.c_str(), static_cast<unsigned int>(request.port));
 
-                startResolveOrConnect(request.host, request.port);
+                if (request.direction == kConnectDirectionReverse) {
+                    if (!handleReverseConnect(request))
+                        return;
+                } else {
+                    startResolveOrConnect(request.host, request.port);
+                }
                 if (state_ == State::kTerm)
                     return;
                 continue;
@@ -600,8 +707,13 @@ void Session::processRecords()
 
             if (state_ == State::kEstablished) {
                 if (is_udp_) {
-                    if (!record.payload.empty() &&
-                        udp_socket_->send(record.payload.data(), record.payload.size()) < 0) {
+                    const ssize_t sent = record.payload.empty() ? 0 :
+                        (reverse_ ? udp_socket_->send(record.payload.data(),
+                                                      record.payload.size(),
+                                                      reverse_udp_user_)
+                                  : udp_socket_->send(record.payload.data(),
+                                                      record.payload.size()));
+                    if (sent < 0) {
                         LogNotice("[%u] send udp datagram fail", token_.id());
                         endSession();
                         return;
@@ -779,6 +891,7 @@ void Session::FillStats(SessionStats &stats) const
     stats.remote = presence_ ? "-"
                              : (remote_target_.empty() ? "-" : remote_target_);
     stats.proto = presence_ ? "-" : proto_;
+    stats.direction = presence_ ? "-" : (reverse_ ? "reverse" : "forward");
     stats.protocol_version = handshake_.Version();
     stats.control = handshake_.IsControl();
     stats.presence = presence_;
@@ -841,6 +954,26 @@ void Session::processPresenceRecords(network::Buffer &buff)
 
             if (record.type == kRecordPing || record.type == kRecordPong) {
                 resetPresenceTimer();
+            } else if (record.type == kRecordReverseRegister) {
+                ReverseRegister request;
+                std::string error;
+                bool ok = DecodeReverseRegister(record.payload.data(),
+                                                record.payload.size(), request);
+                if (ok) {
+                    network::IPAddress ip;
+                    uint16_t port = 0;
+                    const std::string client_ip =
+                        client_conn_->peerAddr().get(ip, port) ? ip.toString() : "";
+                    ok = parent_.reverseManager().Register(
+                        token_, handshake_.ClientId(),
+                        parent_.config().FindClientName(handshake_.ClientId()),
+                        client_ip, request.channel_name, request.proto,
+                        request.bind_host, request.bind_port, error);
+                } else {
+                    error = "invalid reverse register";
+                }
+                sendReverseBindResult(ok ? request.channel_name : std::string(),
+                                      ok, error);
             } else if (record.type == kRecordClose) {
                 endSession();
                 return;
@@ -870,6 +1003,49 @@ void Session::onPresenceTimeout()
         return;
     LogNotice("[%u] presence heartbeat timeout: %s", token_.id(),
               handshake_.ClientId().c_str());
+    endSession();
+}
+
+bool Session::sendReverseOpen(uint32_t reverse_id, const std::string &channel)
+{
+    if (!presence_ || client_conn_ == nullptr || send_cipher_.IsFailed())
+        return false;
+
+    ReverseOpen request;
+    request.reverse_id = reverse_id;
+    request.channel_name = channel;
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wire;
+    if (!EncodeReverseOpen(request, payload) ||
+        !send_cipher_.Seal(kRecordReverseOpen, payload.data(), payload.size(), wire) ||
+        !client_conn_->send(wire.data(), wire.size()))
+        return false;
+    return true;
+}
+
+bool Session::sendReverseBindResult(const std::string &channel, bool success,
+                                    const std::string &error)
+{
+    if (!presence_ || client_conn_ == nullptr || send_cipher_.IsFailed())
+        return false;
+
+    ReverseBindResult result;
+    result.channel_name = channel;
+    result.success = success;
+    result.error = error;
+
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> wire;
+    if (!EncodeReverseBindResult(result, payload) ||
+        !send_cipher_.Seal(kRecordReverseBindResult, payload.data(), payload.size(), wire) ||
+        !client_conn_->send(wire.data(), wire.size()))
+        return false;
+    return true;
+}
+
+void Session::close()
+{
     endSession();
 }
 

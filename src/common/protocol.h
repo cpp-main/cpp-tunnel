@@ -42,11 +42,18 @@ constexpr uint8_t kRecordConfig = 0x03;
 constexpr uint8_t kRecordConnect = 0x04;
 constexpr uint8_t kRecordPing = 0x05;
 constexpr uint8_t kRecordPong = 0x06;
+constexpr uint8_t kRecordReverseRegister = 0x07;
+constexpr uint8_t kRecordReverseOpen = 0x08;
+constexpr uint8_t kRecordReverseBindResult = 0x09;
 
 constexpr size_t kMaxChannelNameSize = 64;
 constexpr size_t kMaxConnectHostSize = 255;
 constexpr size_t kMaxConnectProtoSize = 16;
 constexpr size_t kMaxConnectSourceSize = 64;
+constexpr size_t kMaxReverseErrorSize = 255;
+
+constexpr uint8_t kConnectDirectionForward = 0;
+constexpr uint8_t kConnectDirectionReverse = 1;
 
 struct ConnectRequest {
     std::string channel_name;
@@ -54,7 +61,34 @@ struct ConnectRequest {
     std::string host;
     uint16_t port = 0;
     std::string source;   //!< 浏览器/本地应用访问 client 的地址，如 127.0.0.1:54321
+    uint8_t direction = kConnectDirectionForward;
+    uint32_t reverse_id = 0;
 };
+
+struct ReverseRegister {
+    std::string channel_name;
+    std::string proto;
+    std::string bind_host;
+    uint16_t bind_port = 0;
+};
+
+struct ReverseOpen {
+    uint32_t reverse_id = 0;
+    std::string channel_name;
+};
+
+struct ReverseBindResult {
+    std::string channel_name;
+    bool success = false;
+    std::string error;
+};
+
+bool EncodeReverseRegister(const ReverseRegister &request, std::vector<uint8_t> &payload);
+bool DecodeReverseRegister(const uint8_t *data, size_t size, ReverseRegister &request);
+bool EncodeReverseOpen(const ReverseOpen &request, std::vector<uint8_t> &payload);
+bool DecodeReverseOpen(const uint8_t *data, size_t size, ReverseOpen &request);
+bool EncodeReverseBindResult(const ReverseBindResult &result, std::vector<uint8_t> &payload);
+bool DecodeReverseBindResult(const uint8_t *data, size_t size, ReverseBindResult &result);
 
 //! 数据会话在握手后发送，告知 server 本次要连接的目标。
 bool EncodeConnectRequest(const ConnectRequest &request, std::vector<uint8_t> &payload);

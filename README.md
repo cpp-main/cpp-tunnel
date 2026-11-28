@@ -36,7 +36,9 @@ For example, map local `127.0.0.1:1080` to the server's `cpp-socks5` at `127.0.0
 - Per-client independent keys via server `clients` + client `client_id` (protocol v2).
 - The same `client_id` may be used by multiple concurrent clients; sessions are independent.
 - The client opens a persistent presence connection at startup and reconnects every 3 seconds on failure, so idle clients still appear online.
-- Client `channels` define multiple TCP/UDP local endpoints and their remote targets.
+- Client `channels` define multiple TCP/UDP entries with forward or reverse direction.
+- Forward: client listens on `local`; server connects to `remote`.
+- Reverse: server listens on `remote`; when a user connects, the client connects to local `local`.
 - TCP: one encrypted tunnel per local TCP connection.
 - UDP: one encrypted tunnel and server UDP socket per local UDP source endpoint.
 - Server Web dashboard grouped by client_id with collapsible client sections.
@@ -175,6 +177,7 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
     "channels": [
       {
         "name": "socks5",
+        "direction": "forward",
         "proto": "tcp",
         "local": "127.0.0.1:1080",
         "remote": "127.0.0.1:1080"
@@ -199,9 +202,10 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
 | `timeout` | Handshake / connect timeout in seconds |
 | `channels` | Local endpoint list; at least one |
 | `channels[].name` | Channel name for logs/dashboard; auto-generated if omitted |
+| `channels[].direction` | `forward` (default) or `reverse` |
 | `channels[].proto` | `tcp` or `udp` |
-| `channels[].local` | Local client listen endpoint |
-| `channels[].remote` | Destination the server should connect to |
+| `channels[].local` | Forward: client listen endpoint; reverse: local target reachable from client |
+| `channels[].remote` | Forward: destination the server connects to; reverse: server listen endpoint |
 | `dns` | Optional; used when `server` is a domain |
 | `bind` | Legacy fallback for a single TCP channel when `channels` is absent |
 
@@ -226,13 +230,23 @@ cpp-tunnel-client.exe -c client.conf
 - UDP: one encrypted tunnel and one server UDP socket per local UDP source address:port; replies are routed back to the exact source. Idle UDP flows are reclaimed after 60 seconds.
 - `proto` supports `tcp` and `udp`.
 
+### Forward and reverse channels
+
+- `direction: "forward"`: client listens on `local`; when a local user connects, the tunnel server connects to `remote`.
+- `direction: "reverse"`: client registers `remote` over its presence connection; the server binds that endpoint. When a user connects, the server asks the client over presence to connect its local `local` target, then a new encrypted data tunnel carries the traffic.
+- For reverse channels, `remote` is the server listen endpoint and must be bindable/allowed by the server firewall.
+- A client may mix forward and reverse channels.
+- Reverse mode lets server-side users reach whatever the client's `local` target exposes; only run trusted clients.
+
 ## Web monitor
 
 The server serves a dashboard on `http://127.0.0.1:8080/` by default. If `web_password` is non-empty, the browser prompts for Basic Auth using `web_username` (default `admin`).
 
 - `/api/stats` returns JSON; the page refreshes once per second.
+- The dashboard has separate “Forward proxy” and “Reverse proxy” sections.
 - The client group shows the IP address the client uses to connect to the server.
-- Connection rows under a channel show the browser/local application source address as seen by the client.
+- Forward connection rows show the browser/application source address seen by the client.
+- Reverse connection rows show the address/port of the user connecting to the server.
 - Groups sessions by `client_id`; the displayed client name comes from server `clients[].name`.
 - Inside each client, sessions are grouped by channel. The channel header shows its remote target and TCP/UDP type.
 - Connection rows show only: peer address, state, up/down rates, up/down totals and duration.

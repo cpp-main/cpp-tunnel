@@ -16,6 +16,7 @@
 
 #include "win_config.h"
 #include "win_presence.h"
+#include "win_reverse_udp.h"
 #include "win_session.h"
 #include "win_udp_relay.h"
 
@@ -187,6 +188,121 @@ DWORD WINAPI AcceptThreadProc(LPVOID param)
     return 0;
 }
 
+SOCKET ConnectTcpTarget(const std::string &host, uint16_t port, int timeout_seconds)
+{
+    addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo *result = nullptr;
+    if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &result) != 0)
+        return INVALID_SOCKET;
+
+    SOCKET connected = INVALID_SOCKET;
+    for (addrinfo *p = result; p != nullptr; p = p->ai_next) {
+        SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET)
+            continue;
+
+        u_long nonblock = 1;
+        ::ioctlsocket(s, FIONBIO, &nonblock);
+        int ret = ::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        if (ret == SOCKET_ERROR) {
+            const int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                ::closesocket(s);
+                continue;
+            }
+            fd_set write_set;
+            FD_ZERO(&write_set);
+            FD_SET(s, &write_set);
+            timeval tv;
+            tv.tv_sec = timeout_seconds;
+            tv.tv_usec = 0;
+            if (::select(0, nullptr, &write_set, nullptr, &tv) <= 0) {
+                ::closesocket(s);
+                continue;
+            }
+            int so_error = 0;
+            int len = sizeof(so_error);
+            if (::getsockopt(s, SOL_SOCKET, SO_ERROR,
+                             reinterpret_cast<char*>(&so_error), &len) != 0 ||
+                so_error != 0) {
+                ::closesocket(s);
+                continue;
+            }
+        }
+        nonblock = 0;
+        ::ioctlsocket(s, FIONBIO, &nonblock);
+        connected = s;
+        break;
+    }
+    ::freeaddrinfo(result);
+    return connected;
+}
+
+struct ReverseTcpParam {
+    std::vector<sockaddr_in> servers;
+    std::string key;
+    std::string client_id;
+    cpp_tunnel::win32::ChannelConfig channel;
+    int timeout_seconds;
+    uint32_t reverse_id;
+};
+
+DWORD WINAPI ReverseTcpThreadProc(LPVOID param)
+{
+    ReverseTcpParam *p = static_cast<ReverseTcpParam*>(param);
+    SOCKET local_socket = ConnectTcpTarget(p->channel.local_host,
+                                           p->channel.local_port,
+                                           p->timeout_seconds);
+    if (local_socket != INVALID_SOCKET) {
+        const int id = static_cast<int>(InterlockedIncrement(&g_next_session_id));
+        cpp_tunnel::win32::Session session(
+            local_socket, p->servers, p->key, p->client_id,
+            p->channel.name, "tcp", p->channel.local_host, p->channel.local_port,
+            p->timeout_seconds, id, cpp_tunnel::kConnectDirectionReverse,
+            p->reverse_id);
+        session.Run();
+    } else {
+        std::fprintf(stderr, "reverse tcp local connect fail: %s:%u\n",
+                     p->channel.local_host.c_str(),
+                     static_cast<unsigned int>(p->channel.local_port));
+    }
+    delete p;
+    return 0;
+}
+
+void StartReverseSession(const std::vector<sockaddr_in> &servers,
+                         const cpp_tunnel::win32::ClientConfig &cfg,
+                         const std::string &channel_name, uint32_t reverse_id)
+{
+    for (const auto &channel : cfg.channels) {
+        if (channel.direction != "reverse" || channel.name != channel_name)
+            continue;
+
+        if (channel.proto == "tcp") {
+            auto *param = new ReverseTcpParam{servers, cfg.key, cfg.client_id,
+                                              channel, cfg.timeout_seconds,
+                                              reverse_id};
+            HANDLE thread = ::CreateThread(nullptr, 0, ReverseTcpThreadProc,
+                                           param, 0, nullptr);
+            if (thread != nullptr)
+                ::CloseHandle(thread);
+            else
+                delete param;
+        } else {
+            auto *session = new cpp_tunnel::win32::ReverseUdp(
+                servers, cfg.key, cfg.client_id, channel, cfg.timeout_seconds,
+                reverse_id);
+            session->Start();
+        }
+        return;
+    }
+}
+
 void PrintUsage(const char *exe)
 {
     std::printf("Usage: %s [-c config.json]\n", exe);
@@ -267,7 +383,10 @@ int main(int argc, char *argv[])
     cpp_tunnel::win32::Presence *presence = nullptr;
     if (!cfg.client_id.empty()) {
         presence = new cpp_tunnel::win32::Presence(
-            servers, cfg.key, cfg.client_id, cfg.timeout_seconds);
+            servers, cfg.key, cfg.client_id, cfg.timeout_seconds, cfg.channels,
+            [servers, cfg](const std::string &channel, uint32_t reverse_id) {
+                StartReverseSession(servers, cfg, channel, reverse_id);
+            });
         presence->Start();
     } else {
         std::fprintf(stderr, "presence connection requires client_id; skipped\n");
@@ -282,6 +401,15 @@ int main(int argc, char *argv[])
     };
 
     for (const auto &channel : cfg.channels) {
+        if (channel.direction == "reverse") {
+            if (!channel_text.empty())
+                channel_text += ",";
+            channel_text += channel.name + "(reverse/" + channel.proto + ")=" +
+                            channel.remote_host + ":" +
+                            std::to_string(channel.remote_port);
+            continue;
+        }
+
         if (channel.proto == "tcp") {
             SOCKET listener = CreateListener(channel.local_host, channel.local_port,
                                              cfg.backlog, error);

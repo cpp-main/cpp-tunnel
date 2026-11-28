@@ -365,6 +365,50 @@ void TestV2HandshakeAndRecords()
     Check(!DecodeConnectRequest(connect_payload.data(), connect_payload.size(),
                                 parsed_connect),
           "reject malformed connect request");
+
+    connect.direction = kConnectDirectionReverse;
+    connect.reverse_id = 0x12345678;
+    connect.host = "127.0.0.1";
+    connect.port = 8080;
+    Check(EncodeConnectRequest(connect, connect_payload) &&
+          DecodeConnectRequest(connect_payload.data(), connect_payload.size(),
+                               parsed_connect) &&
+          parsed_connect.direction == kConnectDirectionReverse &&
+          parsed_connect.reverse_id == 0x12345678,
+          "connect reverse roundtrip");
+
+    ReverseRegister reg;
+    reg.channel_name = "reverse-web";
+    reg.proto = "tcp";
+    reg.bind_host = "0.0.0.0";
+    reg.bind_port = 18080;
+    std::vector<uint8_t> reg_payload;
+    Check(EncodeReverseRegister(reg, reg_payload), "encode reverse register");
+    ReverseRegister parsed_reg;
+    Check(DecodeReverseRegister(reg_payload.data(), reg_payload.size(), parsed_reg) &&
+          parsed_reg.channel_name == "reverse-web" &&
+          parsed_reg.bind_port == 18080, "decode reverse register");
+
+    ReverseOpen open;
+    open.reverse_id = 0x87654321;
+    open.channel_name = "reverse-web";
+    std::vector<uint8_t> open_payload;
+    Check(EncodeReverseOpen(open, open_payload), "encode reverse open");
+    ReverseOpen parsed_open;
+    Check(DecodeReverseOpen(open_payload.data(), open_payload.size(), parsed_open) &&
+          parsed_open.reverse_id == 0x87654321, "decode reverse open");
+
+    ReverseBindResult bind_result;
+    bind_result.channel_name = "reverse-web";
+    bind_result.success = false;
+    bind_result.error = "address in use";
+    std::vector<uint8_t> result_payload;
+    Check(EncodeReverseBindResult(bind_result, result_payload), "encode bind result");
+    ReverseBindResult parsed_result;
+    Check(DecodeReverseBindResult(result_payload.data(), result_payload.size(),
+                                  parsed_result) &&
+          !parsed_result.success && parsed_result.error == "address in use",
+          "decode bind result");
 }
 
 }

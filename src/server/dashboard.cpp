@@ -49,6 +49,9 @@ th{background:#f9fafb;color:#4b5563;font-weight:600;border-top:0}
 .muted{color:#9ca3af}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .est{color:#047857;font-weight:600}
+section.direction{margin-bottom:24px}
+section.direction>h2{font-size:17px;margin:0 0 12px;color:#111827}
+section.direction>h2 .meta{font-weight:400;font-size:13px;margin-left:8px}
 </style>
 </head>
 <body>
@@ -131,10 +134,14 @@ sortDirEl.addEventListener('click', () => {
   renderGroups(lastRows);
 });
 
-function renderGroups(rows){
-  lastRows = rows;
+function renderDirectional(rows, onlineIds, direction, title){
   const clients = new Map();
+  let connectionCount = 0;
+
   for (const row of rows) {
+    if (row.presence || (row.direction || 'forward') !== direction)
+      continue;
+
     const key = row.client_id || row.peer || 'unknown';
     let g = clients.get(key);
     if (!g) {
@@ -142,7 +149,7 @@ function renderGroups(rows){
         id: key,
         name: row.client_name || row.client_id || key,
         client_ips: new Set(),
-        online: false,
+        online: onlineIds.has(key),
         sessions: [],
         up_kb_s: 0, down_kb_s: 0, up_bytes: 0, down_bytes: 0
       };
@@ -150,21 +157,18 @@ function renderGroups(rows){
     }
     if (row.client_ip && row.client_ip.length)
       g.client_ips.add(row.client_ip);
-    if (row.presence || row.state !== 'closed')
+    if (row.state !== 'closed')
       g.online = true;
     g.up_kb_s += row.up_kb_s || 0;
     g.down_kb_s += row.down_kb_s || 0;
     g.up_bytes += row.up_bytes || 0;
     g.down_bytes += row.down_bytes || 0;
-    if (!row.presence)
-      g.sessions.push(row);
+    g.sessions.push(row);
   }
 
-  let connectionCount = 0;
   const html = [];
-
   for (const g of Array.from(clients.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
-    const clientKey = 'C:' + g.id;
+    const clientKey = 'C:' + direction + ':' + g.id;
     const clientOpen = expanded[clientKey] !== false;
     const clientIps = Array.from(g.client_ips).map(esc).join(', ');
     const idPart = g.name !== g.id
@@ -190,7 +194,7 @@ function renderGroups(rows){
 
     const channelHtml = [];
     for (const ch of Array.from(channelMap.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
-      const chKey = 'H:' + g.id + ':' + ch.key;
+      const chKey = 'H:' + direction + ':' + g.id + ':' + ch.key;
       const chOpen = expanded[chKey] !== false;
       connectionCount += ch.sessions.length;
       const sessionRows = sortSessions(ch.sessions).map(x => `<tr>
@@ -233,10 +237,29 @@ function renderGroups(rows){
     </details>`);
   }
 
-  groupsEl.innerHTML = html.length ? html.join('') :
-      '<div class="muted">暂无客户端连接</div>';
-  document.getElementById('online').textContent = clients.size;
-  document.getElementById('channels').textContent = connectionCount;
+  return `<section class="direction">
+    <h2>${title} <span class="meta">${clients.size} 个客户端 / ${connectionCount} 个连接</span></h2>
+    ${html.length ? html.join('') : '<div class="muted">暂无连接</div>'}
+  </section>`;
+}
+
+function renderGroups(rows){
+  lastRows = rows;
+  const onlineIds = new Set();
+  let channelCount = 0;
+
+  for (const row of rows) {
+    if (row.client_id)
+      onlineIds.add(row.client_id);
+    if (!row.presence)
+      ++channelCount;
+  }
+
+  groupsEl.innerHTML =
+      renderDirectional(rows, onlineIds, 'forward', '正向代理') +
+      renderDirectional(rows, onlineIds, 'reverse', '反向代理');
+  document.getElementById('online').textContent = onlineIds.size;
+  document.getElementById('channels').textContent = channelCount;
 }
 
 async function refresh(){

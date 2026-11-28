@@ -178,10 +178,16 @@ Module::Module(tbox::main::Context &ctx)
 {
     metrics_timer_->initialize(std::chrono::seconds(1), tbox::event::Event::Mode::kPersist);
     metrics_timer_->setCallback(std::bind(&Module::onMetricsTimer, this));
+
+    reverse_manager_ = new ReverseManager(
+        ctx.loop(),
+        std::bind(&Module::sendReverseOpen, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3),
+        std::bind(&Module::closeReverseSession, this, std::placeholders::_1));
 }
 
 Module::~Module()
 {
+    CHECK_DELETE_RESET_OBJ(reverse_manager_);
     CHECK_DELETE_RESET_OBJ(web_server_);
     CHECK_DELETE_RESET_OBJ(metrics_timer_);
     CHECK_DELETE_RESET_OBJ(tcp_acceptor_);
@@ -571,6 +577,7 @@ std::string Module::buildStatsJson()
             row["source"] = stats.source;
             row["remote"] = stats.remote;
             row["proto"] = stats.proto;
+            row["direction"] = stats.direction;
             row["state"] = stats.state;
             row["protocol_version"] = stats.protocol_version;
             row["presence"] = stats.presence;
@@ -643,6 +650,9 @@ void Module::onStop()
         session->stop();
         CHECK_DELETE_OBJ(session);
     });
+    session_cabinet_.clear();
+    reverse_session_tokens_.clear();
+    CHECK_DELETE_RESET_OBJ(reverse_manager_);
 }
 
 void Module::onCleanup()
@@ -671,6 +681,37 @@ void Module::toJson(tbox::Json &js) const
     js["client_count"] = config_.clients.size();
 }
 
+void Module::sendReverseOpen(Session::Token token, uint32_t reverse_id,
+                             const std::string &channel)
+{
+    Session *session = session_cabinet_.at(token);
+    if (session != nullptr && session->IsPresence())
+        session->sendReverseOpen(reverse_id, channel);
+}
+
+void Module::closeReverseSession(uint32_t reverse_id)
+{
+    auto it = reverse_session_tokens_.find(reverse_id);
+    if (it == reverse_session_tokens_.end())
+        return;
+    Session *session = session_cabinet_.at(it->second);
+    if (session != nullptr)
+        session->close();
+    reverse_session_tokens_.erase(it);
+}
+
+void Module::onReverseSessionAttached(uint32_t reverse_id, Session::Token token)
+{
+    reverse_session_tokens_[reverse_id] = token;
+}
+
+void Module::onReverseSessionClosed(uint32_t reverse_id, Session::Token token)
+{
+    auto it = reverse_session_tokens_.find(reverse_id);
+    if (it != reverse_session_tokens_.end() && it->second == token)
+        reverse_session_tokens_.erase(it);
+}
+
 void Module::onNewConnection(tbox::network::TcpConnection *new_conn)
 {
     auto new_token = session_cabinet_.alloc();
@@ -683,6 +724,8 @@ void Module::onNewConnection(tbox::network::TcpConnection *new_conn)
 void Module::onSessionClosed(Session::Token token)
 {
     Session *session = session_cabinet_.at(token);
+    if (session != nullptr && session->IsPresence() && reverse_manager_ != nullptr)
+        reverse_manager_->Unregister(token);
     if (session != nullptr && !session->IsControlSession()) {
         SessionStats stats;
         session->FillStats(stats);

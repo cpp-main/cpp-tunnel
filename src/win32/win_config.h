@@ -10,6 +10,7 @@ namespace win32 {
 
 struct ChannelConfig {
     std::string name;
+    std::string direction;
     std::string proto;
     std::string local_host;
     uint16_t local_port = 0;

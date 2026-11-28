@@ -97,7 +97,8 @@ Session::Session(SOCKET local_socket, const std::vector<sockaddr_in> &servers,
                  const std::string &key, const std::string &client_id,
                  const std::string &channel_name, const std::string &proto,
                  const std::string &remote_host, uint16_t remote_port,
-                 int timeout_seconds, int id)
+                 int timeout_seconds, int id,
+                 uint8_t direction, uint32_t reverse_id)
   : local_socket_(local_socket)
   , servers_(servers)
   , key_(key)
@@ -106,6 +107,8 @@ Session::Session(SOCKET local_socket, const std::vector<sockaddr_in> &servers,
   , remote_host_(remote_host)
   , remote_port_(remote_port)
   , has_remote_target_(!remote_host.empty() && remote_port != 0)
+  , direction_(direction)
+  , reverse_id_(reverse_id)
   , timeout_seconds_(timeout_seconds > 0 ? timeout_seconds : 10)
   , id_(id)
   , handshake_(key, client_id)
@@ -267,6 +270,8 @@ bool Session::SendConnectRequest()
     request.proto = proto_.empty() ? "tcp" : proto_;
     request.host = remote_host_;
     request.port = remote_port_;
+    request.direction = direction_;
+    request.reverse_id = reverse_id_;
 
     sockaddr_in local_peer;
     int local_peer_len = sizeof(local_peer);

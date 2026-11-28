@@ -76,6 +76,7 @@ bool ParseChannel(const tbox::Json &item, size_t index, ChannelConfig &channel)
     }
 
     tbox::util::json::GetField(item, "name", channel.name);
+    tbox::util::json::GetField(item, "direction", channel.direction);
     tbox::util::json::GetField(item, "proto", channel.proto);
     std::string local;
     std::string remote;
@@ -83,6 +84,7 @@ bool ParseChannel(const tbox::Json &item, size_t index, ChannelConfig &channel)
     tbox::util::json::GetField(item, "remote", remote);
 
     channel.name = TrimWhitespace(channel.name);
+    channel.direction = TrimWhitespace(channel.direction);
     channel.proto = TrimWhitespace(channel.proto);
 
     if (channel.name.empty())
@@ -92,23 +94,27 @@ bool ParseChannel(const tbox::Json &item, size_t index, ChannelConfig &channel)
         return false;
     }
 
+    if (channel.direction.empty())
+        channel.direction = "forward";
+    if (channel.direction != "forward" && channel.direction != "reverse") {
+        LogErr("channel %s: unsupported direction: %s", channel.name.c_str(), channel.direction.c_str());
+        return false;
+    }
+
     if (channel.proto.empty())
         channel.proto = "tcp";
     if (channel.proto != "tcp" && channel.proto != "udp") {
-        LogErr("channel %s: unsupported proto: %s",
-               channel.name.c_str(), channel.proto.c_str());
+        LogErr("channel %s: unsupported proto: %s", channel.name.c_str(), channel.proto.c_str());
         return false;
     }
 
     if (!SplitHostPort(local, channel.local_host, channel.local_port)) {
-        LogErr("channel %s: invalid local address: %s",
-               channel.name.c_str(), local.c_str());
+        LogErr("channel %s: invalid local address: %s", channel.name.c_str(), local.c_str());
         return false;
     }
 
     if (!SplitHostPort(remote, channel.remote_host, channel.remote_port)) {
-        LogErr("channel %s: invalid remote address: %s",
-               channel.name.c_str(), remote.c_str());
+        LogErr("channel %s: invalid remote address: %s", channel.name.c_str(), remote.c_str());
         return false;
     }
 
@@ -125,6 +131,20 @@ Module::Module(tbox::main::Context &ctx)
 
 Module::~Module()
 {
+    for (auto &item : reverse_tcp_starters_) {
+        if (item.second != nullptr) {
+            item.second->stop();
+            delete item.second;
+        }
+    }
+    reverse_tcp_starters_.clear();
+    for (auto &item : reverse_udp_sessions_) {
+        if (item.second != nullptr) {
+            item.second->stop();
+            delete item.second;
+        }
+    }
+    reverse_udp_sessions_.clear();
     CHECK_DELETE_RESET_OBJ(presence_);
     cleanupAcceptors();
 }
@@ -204,6 +224,7 @@ bool Module::loadChannels(const tbox::Json &js)
         //! 旧配置兼容：bind + server 端 target。
         ChannelConfig channel;
         channel.name = "legacy";
+        channel.direction = "forward";
         channel.proto = "tcp";
         if (!SplitHostPort(config_.bind, channel.local_host, channel.local_port)) {
             LogErr("invalid legacy \"bind\": %s", config_.bind.c_str());
@@ -274,7 +295,11 @@ bool Module::onInit(const tbox::Json &js)
 bool Module::onStart()
 {
     if (!config_.client_id.empty()) {
-        presence_ = new Presence(ctx(), dns_, config_);
+        presence_ = new Presence(
+            ctx(), dns_, config_,
+            [this](const std::string &channel, uint32_t id) {
+                onReverseOpen(channel, id);
+            });
         presence_->start();
     } else {
         LogWarn("presence connection requires \"client_id\"; skipped");
@@ -297,6 +322,9 @@ bool Module::startAcceptors()
 
     for (size_t i = 0; i < config_.channels.size(); ++i) {
         const auto &channel = config_.channels[i];
+        if (channel.direction == "reverse")
+            continue;
+
         const std::string text = channel.local_host + ":" + std::to_string(channel.local_port);
 
         if (channel.proto == "tcp") {
@@ -353,7 +381,7 @@ bool Module::startAcceptors()
     for (const auto &channel : config_.channels) {
         if (!text.empty())
             text += ",";
-        text += channel.name + "(" + channel.proto + ")=" +
+        text += channel.name + "(" + channel.direction + "/" + channel.proto + ")=" +
                 channel.local_host + ":" + std::to_string(channel.local_port);
     }
     LogInfo("tunnel client started, channels: %s", text.c_str());
@@ -388,8 +416,7 @@ void Module::cleanupAcceptors()
     acceptor_started_ = false;
 }
 
-void Module::onUdpDatagram(size_t channel_index, const void *data, size_t size,
-                           const tbox::network::SockAddr &peer)
+void Module::onUdpDatagram(size_t channel_index, const void *data, size_t size, const tbox::network::SockAddr &peer)
 {
     LogDbg("udp datagram: channel=%u, size=%u, from=%s",
            static_cast<unsigned int>(channel_index),
@@ -448,6 +475,22 @@ void Module::onStop()
         CHECK_DELETE_RESET_OBJ(presence_);
     }
 
+    for (auto &item : reverse_tcp_starters_) {
+        if (item.second != nullptr) {
+            item.second->stop();
+            delete item.second;
+        }
+    }
+    reverse_tcp_starters_.clear();
+    reverse_tcp_tokens_.clear();
+    for (auto &item : reverse_udp_sessions_) {
+        if (item.second != nullptr) {
+            item.second->stop();
+            delete item.second;
+        }
+    }
+    reverse_udp_sessions_.clear();
+
     if (acceptor_started_) {
         for (auto &runtime : runtimes_) {
             if (runtime.tcp_acceptor != nullptr)
@@ -493,6 +536,79 @@ void Module::toJson(tbox::Json &js) const
     js["udp_session_count"] = udp_sessions;
 }
 
+void Module::removeReverseStarter(uint32_t reverse_id)
+{
+    auto it = reverse_tcp_starters_.find(reverse_id);
+    if (it == reverse_tcp_starters_.end())
+        return;
+    auto *starter = it->second;
+    reverse_tcp_starters_.erase(it);
+    starter->stop();
+    ctx().loop()->runNext([starter] { delete starter; });
+}
+
+void Module::onReverseOpen(const std::string &channel_name, uint32_t reverse_id)
+{
+    if (reverse_tcp_starters_.find(reverse_id) != reverse_tcp_starters_.end() ||
+        reverse_tcp_tokens_.find(reverse_id) != reverse_tcp_tokens_.end() ||
+        reverse_udp_sessions_.find(reverse_id) != reverse_udp_sessions_.end()) {
+        LogNotice("duplicate reverse open: %u", reverse_id);
+        return;
+    }
+
+    const ChannelConfig *channel = nullptr;
+    for (const auto &item : config_.channels) {
+        if (item.name == channel_name && item.direction == "reverse") {
+            channel = &item;
+            break;
+        }
+    }
+    if (channel == nullptr) {
+        LogNotice("reverse open for unknown channel: %s", channel_name.c_str());
+        return;
+    }
+
+    if (channel->proto == "udp") {
+        auto *session = new ReverseUdpSession(
+            ctx(), *this, reverse_id, channel_name,
+            channel->local_host, channel->local_port);
+        reverse_udp_sessions_[reverse_id] = session;
+        LogInfo("reverse udp client started: channel=%s, id=%u", channel_name.c_str(), reverse_id);
+        session->start();
+        return;
+    }
+
+    auto *starter = new ReverseTcpStarter(
+        ctx(), dns_, channel->local_host, channel->local_port,
+        config_.timeout_seconds,
+        [this, channel_name, channel, reverse_id](tbox::network::TcpConnection *local_conn) {
+            removeReverseStarter(reverse_id);
+            auto token = session_cabinet_.alloc();
+            auto *session = new Session(
+                ctx(), *this, token, local_conn, channel_name, "tcp",
+                channel->local_host, channel->local_port,
+                kConnectDirectionReverse, reverse_id);
+            session_cabinet_.update(token, session);
+            reverse_tcp_tokens_[reverse_id] = token;
+            LogInfo("reverse tcp client started: channel=%s, id=%u", channel_name.c_str(), reverse_id);
+            session->start();
+        },
+        [this, channel_name, reverse_id] {
+            removeReverseStarter(reverse_id);
+            LogNotice("reverse tcp local connect fail: %s, id=%u", channel_name.c_str(), reverse_id);
+        });
+    reverse_tcp_starters_[reverse_id] = starter;
+    starter->start();
+}
+
+void Module::onReverseUdpClosed(uint32_t reverse_id, ReverseUdpSession *session)
+{
+    auto it = reverse_udp_sessions_.find(reverse_id);
+    if (it != reverse_udp_sessions_.end() && it->second == session)
+        reverse_udp_sessions_.erase(it);
+    ctx().loop()->runNext([session] { delete session; });
+}
+
 void Module::onNewConnection(tbox::network::TcpConnection *new_conn,
                              size_t channel_index)
 {
@@ -513,6 +629,12 @@ void Module::onNewConnection(tbox::network::TcpConnection *new_conn,
 
 void Module::onSessionClosed(Session::Token token)
 {
+    for (auto it = reverse_tcp_tokens_.begin(); it != reverse_tcp_tokens_.end();) {
+        if (it->second == token)
+            it = reverse_tcp_tokens_.erase(it);
+        else
+            ++it;
+    }
     auto session = session_cabinet_.free(token);
     LogDbg("session number: %u", session_cabinet_.size());
     ctx().loop()->runNext([session] { CHECK_DELETE_OBJ(session); });

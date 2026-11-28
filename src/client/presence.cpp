@@ -15,7 +15,7 @@ namespace client {
 using namespace std::placeholders;
 using namespace tbox;
 
-Presence::Presence(main::Context &ctx, dns::Dns &dns, const ClientConfig &config)
+Presence::Presence(main::Context &ctx, dns::Dns &dns, const ClientConfig &config, ReverseOpenCallback on_reverse_open)
   : ctx_(ctx)
   , dns_(dns)
   , config_(config)
@@ -23,6 +23,8 @@ Presence::Presence(main::Context &ctx, dns::Dns &dns, const ClientConfig &config
   , retry_timer_(ctx.loop()->newTimerEvent())
   , heartbeat_timer_(ctx.loop()->newTimerEvent())
   , handshake_(config.key, config.client_id, kClientFlagPresence)
+  , decoder_(recv_cipher_)
+  , on_reverse_open_(std::move(on_reverse_open))
 {
     timeout_timer_->initialize(std::chrono::seconds(config.timeout_seconds), event::Event::Mode::kOneshot);
     timeout_timer_->setCallback(std::bind(&Presence::onTimeout, this));
@@ -168,8 +170,7 @@ void Presence::onConnected(network::TcpConnection *conn)
     conn_->setReceiveCallback(std::bind(&Presence::onReceived, this, _1), 0);
 
     std::vector<uint8_t> hello;
-    if (!handshake_.BuildClientHello(hello) ||
-        !conn_->send(hello.data(), hello.size())) {
+    if (!handshake_.BuildClientHello(hello) || !conn_->send(hello.data(), hello.size())) {
         scheduleRetry();
         return;
     }
@@ -214,6 +215,16 @@ void Presence::onReceived(network::Buffer &buff)
         return;
     }
 
+    if (state_ == State::kOnline) {
+        if (!decoder_.Feed(buff.readableBegin(), buff.readableSize())) {
+            scheduleRetry();
+            return;
+        }
+        buff.hasReadAll();
+        processRecords();
+        return;
+    }
+
     if (state_ != State::kHandshaking) {
         buff.hasReadAll();
         return;
@@ -230,8 +241,7 @@ void Presence::onReceived(network::Buffer &buff)
     if (handshake_buffer_.size() < handshake_expected_size_)
         return;
 
-    if (!handshake_.ParseServerHello(handshake_buffer_.data(),
-                                     handshake_buffer_.size())) {
+    if (!handshake_.ParseServerHello(handshake_buffer_.data(), handshake_buffer_.size())) {
         LogNotice("presence server authentication fail");
         scheduleRetry();
         return;
@@ -242,7 +252,9 @@ void Presence::onReceived(network::Buffer &buff)
         scheduleRetry();
         return;
     }
-    const bool cipher_ok = send_cipher_.Init(keys.client_to_server_key, keys.client_to_server_nonce);
+    const bool cipher_ok =
+        send_cipher_.Init(keys.client_to_server_key, keys.client_to_server_nonce) &&
+        recv_cipher_.Init(keys.server_to_client_key, keys.server_to_client_nonce);
     keys.Clear();
     if (!cipher_ok) {
         scheduleRetry();
@@ -250,8 +262,7 @@ void Presence::onReceived(network::Buffer &buff)
     }
 
     std::vector<uint8_t> finished;
-    if (!handshake_.BuildClientFinished(finished) ||
-        !conn_->send(finished.data(), finished.size())) {
+    if (!handshake_.BuildClientFinished(finished) || !conn_->send(finished.data(), finished.size())) {
         scheduleRetry();
         return;
     }
@@ -261,6 +272,11 @@ void Presence::onReceived(network::Buffer &buff)
     state_ = State::kOnline;
     heartbeat_timer_->enable();
     sendPing();
+    if (!sendReverseRegistrations()) {
+        LogNotice("presence reverse register fail");
+        scheduleRetry();
+        return;
+    }
     LogInfo("presence online: id=%s, server=%s:%u",
             config_.client_id.c_str(), config_.server_host.c_str(),
             static_cast<unsigned int>(config_.server_port));
@@ -285,6 +301,93 @@ bool Presence::sendPing()
     if (!send_cipher_.Seal(kRecordPing, nullptr, 0, wire))
         return false;
     return conn_->send(wire.data(), wire.size());
+}
+
+bool Presence::sendReverseRegistrations()
+{
+    for (const auto &channel : config_.channels) {
+        if (channel.direction != "reverse")
+            continue;
+
+        ReverseRegister request;
+        request.channel_name = channel.name;
+        request.proto = channel.proto;
+        request.bind_host = channel.remote_host;
+        request.bind_port = channel.remote_port;
+
+        std::vector<uint8_t> payload;
+        if (!EncodeReverseRegister(request, payload)) {
+            LogErr("presence encode reverse register fail: %s", channel.name.c_str());
+            return false;
+        }
+
+        std::vector<uint8_t> wire;
+        if (!send_cipher_.Seal(kRecordReverseRegister, payload.data(), payload.size(), wire) ||
+            conn_ == nullptr || !conn_->send(wire.data(), wire.size())) {
+            return false;
+        }
+
+        LogInfo("presence registered reverse channel: %s %s -> %s:%u",
+                channel.name.c_str(), channel.proto.c_str(),
+                channel.remote_host.c_str(),
+                static_cast<unsigned int>(channel.remote_port));
+    }
+    return true;
+}
+
+void Presence::processRecords()
+{
+    for (;;) {
+        Record record;
+        const auto result = decoder_.Next(record);
+        if (result == RecordDecoder::Result::kNeedMore)
+            return;
+        if (result == RecordDecoder::Result::kError) {
+            LogNotice("presence decrypt record fail");
+            scheduleRetry();
+            return;
+        }
+
+        if (record.type == kRecordPing || record.type == kRecordPong) {
+            continue;
+        }
+
+        if (record.type == kRecordReverseOpen) {
+            ReverseOpen request;
+            if (!DecodeReverseOpen(record.payload.data(), record.payload.size(), request)) {
+                LogNotice("presence invalid reverse open");
+                scheduleRetry();
+                return;
+            }
+            if (on_reverse_open_)
+                on_reverse_open_(request.channel_name, request.reverse_id);
+            continue;
+        }
+
+        if (record.type == kRecordReverseBindResult) {
+            ReverseBindResult bind_result;
+            if (!DecodeReverseBindResult(record.payload.data(), record.payload.size(), bind_result)) {
+                LogNotice("presence invalid reverse bind result");
+                scheduleRetry();
+                return;
+            }
+            if (bind_result.success)
+                LogInfo("reverse bind success: %s", bind_result.channel_name.c_str());
+            else
+                LogErr("reverse bind fail: %s: %s", bind_result.channel_name.c_str(),
+                       bind_result.error.c_str());
+            continue;
+        }
+
+        if (record.type == kRecordClose) {
+            scheduleRetry();
+            return;
+        }
+
+        LogNotice("presence unexpected record type: %u", record.type);
+        scheduleRetry();
+        return;
+    }
 }
 
 void Presence::onTimeout()

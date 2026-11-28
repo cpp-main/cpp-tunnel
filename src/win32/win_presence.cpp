@@ -112,11 +112,15 @@ SOCKET ConnectServer(const std::vector<sockaddr_in> &servers, int timeout_second
 
 Presence::Presence(const std::vector<sockaddr_in> &servers,
                    const std::string &key, const std::string &client_id,
-                   int timeout_seconds)
+                   int timeout_seconds,
+                   const std::vector<ChannelConfig> &channels,
+                   ReverseOpenCallback on_reverse_open)
   : servers_(servers)
   , key_(key)
   , client_id_(client_id)
   , timeout_seconds_(timeout_seconds > 0 ? timeout_seconds : 10)
+  , channels_(channels)
+  , on_reverse_open_(std::move(on_reverse_open))
 {
 }
 
@@ -171,7 +175,7 @@ void Presence::Run()
 
         SetTimeout(socket_, 1000);
         uint64_t last_ping_ms = ::GetTickCount64();
-        if (!SendPing())
+        if (!SendPing() || !SendReverseRegistrations())
             break;
 
         uint8_t buf[256];
@@ -185,6 +189,14 @@ void Presence::Run()
 
             const int ret = ::recv(socket_, reinterpret_cast<char*>(buf),
                                    sizeof(buf), 0);
+            if (ret > 0) {
+                if (!decoder_.Feed(buf, static_cast<size_t>(ret)))
+                    break;
+                ProcessRecords();
+                if (stop_)
+                    break;
+                continue;
+            }
             if (ret == 0)
                 break;
             if (ret == SOCKET_ERROR) {
@@ -195,7 +207,6 @@ void Presence::Run()
                     continue;
                 break;
             }
-            //! presence 连接不承载业务数据，忽略任何内容。
         }
 
         if (socket_ != INVALID_SOCKET) {
@@ -233,8 +244,9 @@ bool Presence::Handshake()
     TunnelKeys keys;
     if (!handshake.DeriveKeys(keys))
         return false;
-    const bool cipher_ok = send_cipher_.Init(keys.client_to_server_key,
-                                             keys.client_to_server_nonce);
+    const bool cipher_ok =
+        send_cipher_.Init(keys.client_to_server_key, keys.client_to_server_nonce) &&
+        recv_cipher_.Init(keys.server_to_client_key, keys.server_to_client_nonce);
     keys.Clear();
     if (!cipher_ok)
         return false;
@@ -242,6 +254,78 @@ bool Presence::Handshake()
     std::vector<uint8_t> finished;
     return handshake.BuildClientFinished(finished) &&
            SendAll(socket_, finished.data(), finished.size());
+}
+
+bool Presence::SendReverseRegistrations()
+{
+    for (const auto &channel : channels_) {
+        if (channel.direction != "reverse")
+            continue;
+
+        ReverseRegister request;
+        request.channel_name = channel.name;
+        request.proto = channel.proto;
+        request.bind_host = channel.remote_host;
+        request.bind_port = channel.remote_port;
+
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> wire;
+        if (!EncodeReverseRegister(request, payload) ||
+            !send_cipher_.Seal(kRecordReverseRegister, payload.data(), payload.size(), wire) ||
+            !SendAll(socket_, wire.data(), wire.size()))
+            return false;
+    }
+    return true;
+}
+
+void Presence::ProcessRecords()
+{
+    for (;;) {
+        Record record;
+        const auto result = decoder_.Next(record);
+        if (result == RecordDecoder::Result::kNeedMore)
+            return;
+        if (result == RecordDecoder::Result::kError) {
+            stop_ = true;
+            return;
+        }
+
+        if (record.type == kRecordPing || record.type == kRecordPong)
+            continue;
+
+        if (record.type == kRecordReverseOpen) {
+            ReverseOpen request;
+            if (!DecodeReverseOpen(record.payload.data(), record.payload.size(), request)) {
+                stop_ = true;
+                return;
+            }
+            if (on_reverse_open_)
+                on_reverse_open_(request.channel_name, request.reverse_id);
+            continue;
+        }
+
+        if (record.type == kRecordReverseBindResult) {
+            ReverseBindResult bind_result;
+            if (!DecodeReverseBindResult(record.payload.data(), record.payload.size(),
+                                         bind_result)) {
+                stop_ = true;
+                return;
+            }
+            std::printf("[presence] reverse bind %s: %s\n",
+                        bind_result.success ? "ok" : "fail",
+                        bind_result.channel_name.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+
+        if (record.type == kRecordClose) {
+            stop_ = true;
+            return;
+        }
+
+        stop_ = true;
+        return;
+    }
 }
 
 bool Presence::SendPing()

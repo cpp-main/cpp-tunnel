@@ -8,6 +8,7 @@ TARGET = cpp-tunnel-client.exe
 SOURCES = \
 	client_main.cpp \
 	win_presence.cpp \
+	win_reverse_udp.cpp \
 	win_session.cpp \
 	win_udp_relay.cpp \
 	win_config.cpp \

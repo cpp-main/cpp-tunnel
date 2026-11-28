@@ -34,7 +34,9 @@ class Session {
     Session(tbox::main::Context &ctx, Parent &parent,
             Token token, tbox::network::TcpConnection *local_conn,
             const std::string &channel_name, const std::string &proto,
-            const std::string &remote_host, uint16_t remote_port);
+            const std::string &remote_host, uint16_t remote_port,
+            uint8_t direction = kConnectDirectionForward,
+            uint32_t reverse_id = 0);
     virtual ~Session();
 
     void start();
@@ -87,6 +89,8 @@ class Session {
     State state_ = State::kIdle;
 
     std::string channel_name_;
+    uint8_t direction_ = kConnectDirectionForward;
+    uint32_t reverse_id_ = 0;
     std::string remote_proto_;
     std::string remote_host_;
     uint16_t remote_port_ = 0;

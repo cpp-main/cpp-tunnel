@@ -34,7 +34,9 @@ cpp-socks5 / 其它服务 (如 127.0.0.1:1080)
 - Windows client，原生 WinSock 实现，复用同一套协议与加密代码。
 - 每条本地 TCP 连接对应一条独立加密隧道和一条上游 TCP 连接。
 - 每个本地 UDP 源地址对应一条加密隧道和 server 端独立 UDP socket，保证回复能回到原源端口。
-- client 通过 `channels` 配置多个 TCP/UDP 入口，每个入口分别指定本地监听地址与远端目标。
+- client 通过 `channels` 配置多个 TCP/UDP 入口，支持正向代理与反向代理。
+- 正向代理：client 监听 `local`，server 连接 `remote`。
+- 反向代理：server 监听 `remote`，用户连接后 client 连接本地 `local`。
 - 支持服务端为每个 client 配置独立密钥（`clients` + `client_id`，协议 v2）。
 - 同一个 `client_id` 可被多台 client 同时使用；服务端按连接独立管理，不限制同 ID 并发。
 - client 启动后立即建立常驻在线连接，断线自动重连；即使没有业务流量，Web 也能看到 client 在线。
@@ -191,6 +193,7 @@ cmake --build build-win --config Release
     "channels": [
       {
         "name": "socks5",
+        "direction": "forward",
         "proto": "tcp",
         "local": "127.0.0.1:1080",
         "remote": "127.0.0.1:1080"
@@ -215,9 +218,10 @@ cmake --build build-win --config Release
 | `timeout` | 握手 / 建连超时秒数，默认 10 |
 | `channels` | 本地入口列表，至少一项；每项独立监听 |
 | `channels[].name` | 通道名，用于日志和 Web 展示；缺省自动生成 |
+| `channels[].direction` | `forward`（默认）或 `reverse` |
 | `channels[].proto` | `tcp` 或 `udp` |
-| `channels[].local` | client 本地监听地址，如 `0.0.0.0:1080` |
-| `channels[].remote` | server 要连接的远端地址，如 `127.0.0.1:1080` |
+| `channels[].local` | 正向：client 监听地址；反向：client 本地目标地址 |
+| `channels[].remote` | 正向：server 连接的目标；反向：server 监听地址 |
 | `dns` | 可选。server 为域名时使用 |
 | `bind` | 旧配置兼容，仅在没有 `channels` 时作为单 TCP 通道的本地地址 |
 
@@ -248,6 +252,20 @@ cpp-tunnel-client.exe -c client.conf
 - UDP 流空闲 60 秒后自动关闭；下一次数据报会重新建立。
 - 当前 `proto` 支持 `tcp`、`udp`；其它值启动时报错。
 
+### 正向与反向代理
+
+- `direction: "forward"`：
+  - client 监听 `local`；
+  - 本地用户连接后，client 通过隧道让 server 连接 `remote`。
+- `direction: "reverse"`：
+  - client 通过 presence 连接把 `remote` 注册给 server；
+  - server 绑定该地址与端口；
+  - 用户连接 server 的 `remote` 后，server 通过 presence 通知 client；
+  - client 连接本地 `local`，双方建立新的加密数据隧道双向转发。
+- 反向代理的 `remote` 是 server 端监听地址，需确保 server 可绑定且防火墙放行。
+- 同一个 client 可以同时配置正向和反向通道。
+- 反向代理会让 server 用户访问 client `local` 可达的服务，请只运行可信 client。
+
 ## Web 监控
 
 server 默认在 `127.0.0.1:8080` 提供监控页面：
@@ -259,8 +277,10 @@ http://127.0.0.1:8080/
 配置了非空 `web_password` 时，浏览器会弹出 Basic Auth 登录框，用户名为 `web_username`（默认 `admin`）。
 
 - `/api/stats` 返回 JSON，页面每秒自动刷新；
+- Web 分为“正向代理”和“反向代理”两个独立区域；
 - client 组显示 client 连接 server 时的 IP 地址；
-- 通道下的连接行显示浏览器/本地应用访问 client 时的源地址；
+- 正向连接行显示浏览器/本地应用访问 client 时的源地址；
+- 反向连接行显示用户连接 server 时的地址与端口；
 - 展示按 `client_id` 分组的可折叠列表，client 名称来自 server `clients[].name`；
 - client 组内再按通道分组，通道标题显示通道名、远端目标与 TCP/UDP 类型；
 - 通道下的连接行只显示：客户端地址、状态、上下行速率、上下行总量、时长；

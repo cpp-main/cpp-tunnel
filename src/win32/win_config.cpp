@@ -438,6 +438,7 @@ bool LoadClientConfig(const std::string &path, ClientConfig &cfg, std::string &e
     for (const auto &item : channel_fields) {
         ChannelConfig channel;
         channel.name = TrimWhitespace(GetField(item, "name"));
+        channel.direction = TrimWhitespace(GetField(item, "direction"));
         channel.proto = TrimWhitespace(GetField(item, "proto"));
         const std::string local = GetField(item, "local");
         const std::string remote = GetField(item, "remote");
@@ -450,6 +451,13 @@ bool LoadClientConfig(const std::string &path, ClientConfig &cfg, std::string &e
         }
         if (!names.insert(channel.name).second) {
             error = "duplicate channel name: " + channel.name;
+            return false;
+        }
+
+        if (channel.direction.empty())
+            channel.direction = "forward";
+        if (channel.direction != "forward" && channel.direction != "reverse") {
+            error = "unsupported channel direction: " + channel.direction;
             return false;
         }
 

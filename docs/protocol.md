@@ -181,13 +181,16 @@ wire        = cipher_size:uint32_be || ciphertext(cipher_size)
 | `0x04` | Connect | 数据会话的建连请求，携带 channel/proto/remote |
 | `0x05` | Ping | presence 心跳；payload 为空 |
 | `0x06` | Pong | 预留心跳响应 |
+| `0x07` | ReverseRegister | client 向 server 注册反向监听 |
+| `0x08` | ReverseOpen | server 通知 client 建立反向数据隧道 |
+| `0x09` | ReverseBindResult | server 返回反向监听绑定结果 |
 
 ### 5.1 Connect 记录
 
 数据会话在握手完成后、发送业务 Data 之前，必须先发送一条 Connect 记录：
 
 ```text
-version     : uint8  = 2（新客户端；1 为旧格式，无 source）
+version     : uint8  = 3（新客户端；1/2 为旧格式）
 proto_len   : uint8
 proto       : proto_len 字节，目前为 "tcp" 或 "udp"
 name_len    : uint8
@@ -196,21 +199,33 @@ host_len    : uint8
 host        : host_len 字节
 port        : uint16_be
 source_len  : uint8
-source      : source_len 字节，浏览器/本地应用访问 client 的地址
+source      : source_len 字节，正向下行客户端地址
+direction   : uint8  = 0 正向 / 1 反向
+reverse_id  : uint32_be
 ```
 
 `source` 例如 `127.0.0.1:54321`，仅用于 Web 展示；旧版格式没有该字段，server 显示 `-`。
 
-server 校验后按 `proto` 处理：
+`direction=0` 时 server 校验后按 `proto` 处理：
 
 - `tcp`：连接 `host:port`，后续 Data 记录是双向 TCP 字节流。
 - `udp`：建立连接到 `host:port` 的 UDP socket；后续每条 Data 记录是一个独立 UDP 数据报，server 收到的 UDP 回复也逐条封装成 Data 记录返回。
+
+`direction=1` 为反向数据隧道：`reverse_id` 必须对应 server 已为该 client 创建并挂起的反向用户连接/UDP 源；server 不使用 `host:port` 主动连接，而是把它作为 client 本地目标展示信息。`channel`、`proto`、`client_id` 必须与挂起项一致。
+
+### 5.2 反向控制记录
+
+仅在 presence 连接上使用：
+
+- `ReverseRegister`：`version=1 || channel_len || channel || proto_len || proto || host_len || bind_host || bind_port:uint16_be`。client 让 server 绑定 `bind_host:bind_port`。
+- `ReverseBindResult`：`version=1 || channel_len || channel || success:uint8 || error_len || error`。
+- `ReverseOpen`：`version=1 || reverse_id:uint32_be || channel_len || channel`。server 通知 client 为该 ID 建立反向数据隧道。
 
 `remote` 完全由已认证的 client 指定。server 会按自己的网络权限连接该地址，因此服务器管理员必须信任所有持有有效 PSK 的 client；否则存在被用作内网转发/SSRF 跳板的风险。
 
 为兼容旧版 client，server 在未收到 Connect 而先收到 Data 时，会回退到服务端配置的 `target`（TCP）。
 
-### 5.2 Config 记录（旧版兼容）
+### 5.3 Config 记录（旧版兼容）
 
 仅旧版 control 会话使用。payload：
 
@@ -258,7 +273,7 @@ repeat count:
 
 - `client_id` 保密性。它明文传输，仅作为密钥选择标识，不应包含密码等敏感信息。
 - 防 ID 枚举。未知 client_id 会直接断开；若 ID 本身敏感，需要额外设计。
-- 对 client 指定 remote 目标的网络访问控制。已认证 client 可以让 server 连接其可达的任意 TCP/UDP 地址；请只向可信 client 发放密钥，并配合服务器防火墙/网络策略。
+- 对 client 指定 remote 目标的网络访问控制。已认证 client 可以让 server 连接其可达的任意 TCP/UDP 地址；反向通道还会让 server 用户访问 client 内网可达服务。请只向可信 client 发放密钥，并配合服务器与 client 侧防火墙/网络策略。
 - 前向保密（PSK 泄漏后，历史密文可能被解密）。若要前向保密，需要在握手中加入临时 DH/ECDH。
 - 流量填充。记录长度和连接时间仍可被观察。
 - 抗主动阻断/流量伪装。协议不是 TLS，无法对抗基于流量特征的主动审查。

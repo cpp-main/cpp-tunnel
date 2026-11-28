@@ -43,14 +43,10 @@ UdpRelaySession::UdpRelaySession(main::Context &ctx, Parent &parent,
   , handshake_(parent.config().key, parent.config().client_id)
   , decoder_(recv_cipher_)
 {
-    timeout_timer_->initialize(
-        std::chrono::seconds(parent.config().timeout_seconds),
-        event::Event::Mode::kOneshot);
+    timeout_timer_->initialize(std::chrono::seconds(parent.config().timeout_seconds), event::Event::Mode::kOneshot);
     timeout_timer_->setCallback(std::bind(&UdpRelaySession::onTimeout, this));
 
-    idle_timer_->initialize(
-        std::chrono::seconds(kIdleTimeoutSeconds),
-        event::Event::Mode::kOneshot);
+    idle_timer_->initialize(std::chrono::seconds(kIdleTimeoutSeconds), event::Event::Mode::kOneshot);
     idle_timer_->setCallback(std::bind(&UdpRelaySession::onIdle, this));
 }
 

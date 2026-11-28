@@ -108,7 +108,7 @@ bool EncodeConnectRequest(const ConnectRequest &request, std::vector<uint8_t> &p
         return false;
 
     payload.clear();
-    payload.push_back(2);   //!< request version，2 增加 source 字段
+    payload.push_back(3);   //!< request version：3 增加 direction/reverse_id
     payload.push_back(static_cast<uint8_t>(request.proto.size()));
     payload.insert(payload.end(), request.proto.begin(), request.proto.end());
     payload.push_back(static_cast<uint8_t>(request.channel_name.size()));
@@ -120,6 +120,10 @@ bool EncodeConnectRequest(const ConnectRequest &request, std::vector<uint8_t> &p
     payload.insert(payload.end(), port_bytes, port_bytes + 2);
     payload.push_back(static_cast<uint8_t>(request.source.size()));
     payload.insert(payload.end(), request.source.begin(), request.source.end());
+    payload.push_back(request.direction);
+    uint8_t id_bytes[4];
+    Store32Be(id_bytes, request.reverse_id);
+    payload.insert(payload.end(), id_bytes, id_bytes + 4);
     return true;
 }
 
@@ -129,7 +133,7 @@ bool DecodeConnectRequest(const uint8_t *data, size_t size, ConnectRequest &requ
         return false;
 
     const uint8_t version = data[0];
-    if (version != 1 && version != 2)
+    if (version < 1 || version > 3)
         return false;
 
     size_t offset = 1;
@@ -165,6 +169,19 @@ bool DecodeConnectRequest(const uint8_t *data, size_t size, ConnectRequest &requ
             return false;
     }
 
+    uint8_t direction = kConnectDirectionForward;
+    uint32_t reverse_id = 0;
+    if (version >= 3) {
+        if (offset + 5 > size)
+            return false;
+        direction = data[offset++];
+        reverse_id = Load32Be(data + offset);
+        offset += 4;
+        if (direction != kConnectDirectionForward &&
+            direction != kConnectDirectionReverse)
+            return false;
+    }
+
     if (port == 0 || offset != size)
         return false;
 
@@ -173,8 +190,142 @@ bool DecodeConnectRequest(const uint8_t *data, size_t size, ConnectRequest &requ
     request.host = host;
     request.port = port;
     request.source = source;
+    request.direction = direction;
+    request.reverse_id = reverse_id;
     return true;
 }
+
+bool EncodeReverseRegister(const ReverseRegister &request, std::vector<uint8_t> &payload)
+{
+    if (request.channel_name.empty() || request.channel_name.size() > kMaxChannelNameSize ||
+        request.proto.empty() || request.proto.size() > kMaxConnectProtoSize ||
+        request.bind_host.empty() || request.bind_host.size() > kMaxConnectHostSize ||
+        request.bind_port == 0)
+        return false;
+
+    payload.clear();
+    payload.push_back(1);
+    payload.push_back(static_cast<uint8_t>(request.channel_name.size()));
+    payload.insert(payload.end(), request.channel_name.begin(), request.channel_name.end());
+    payload.push_back(static_cast<uint8_t>(request.proto.size()));
+    payload.insert(payload.end(), request.proto.begin(), request.proto.end());
+    payload.push_back(static_cast<uint8_t>(request.bind_host.size()));
+    payload.insert(payload.end(), request.bind_host.begin(), request.bind_host.end());
+    uint8_t port_bytes[2];
+    Store16Be(port_bytes, request.bind_port);
+    payload.insert(payload.end(), port_bytes, port_bytes + 2);
+    return true;
+}
+
+bool DecodeReverseRegister(const uint8_t *data, size_t size, ReverseRegister &request)
+{
+    if (data == nullptr || size < 1 || data[0] != 1)
+        return false;
+
+    size_t offset = 1;
+    auto read_string = [&](size_t max_size, std::string &out) -> bool {
+        if (offset + 1 > size)
+            return false;
+        const size_t len = data[offset++];
+        if (len > max_size || offset + len > size)
+            return false;
+        out.assign(reinterpret_cast<const char*>(data + offset), len);
+        offset += len;
+        return true;
+    };
+
+    std::string channel;
+    std::string proto;
+    std::string host;
+    if (!read_string(kMaxChannelNameSize, channel) ||
+        !read_string(kMaxConnectProtoSize, proto) ||
+        !read_string(kMaxConnectHostSize, host))
+        return false;
+    if (channel.empty() || proto.empty() || host.empty() || offset + 2 > size)
+        return false;
+
+    const uint16_t port = Load16Be(data + offset);
+    offset += 2;
+    if (port == 0 || offset != size)
+        return false;
+
+    request.channel_name = channel;
+    request.proto = proto;
+    request.bind_host = host;
+    request.bind_port = port;
+    return true;
+}
+
+bool EncodeReverseOpen(const ReverseOpen &request, std::vector<uint8_t> &payload)
+{
+    if (request.reverse_id == 0 ||
+        request.channel_name.empty() || request.channel_name.size() > kMaxChannelNameSize)
+        return false;
+
+    payload.clear();
+    payload.push_back(1);
+    uint8_t id_bytes[4];
+    Store32Be(id_bytes, request.reverse_id);
+    payload.insert(payload.end(), id_bytes, id_bytes + 4);
+    payload.push_back(static_cast<uint8_t>(request.channel_name.size()));
+    payload.insert(payload.end(), request.channel_name.begin(), request.channel_name.end());
+    return true;
+}
+
+bool DecodeReverseOpen(const uint8_t *data, size_t size, ReverseOpen &request)
+{
+    if (data == nullptr || size < 6 || data[0] != 1)
+        return false;
+
+    const uint32_t id = Load32Be(data + 1);
+    const size_t len = data[5];
+    if (id == 0 || len == 0 || len > kMaxChannelNameSize || size != 6 + len)
+        return false;
+
+    request.reverse_id = id;
+    request.channel_name.assign(reinterpret_cast<const char*>(data + 6), len);
+    return true;
+}
+
+bool EncodeReverseBindResult(const ReverseBindResult &result, std::vector<uint8_t> &payload)
+{
+    if (result.channel_name.empty() || result.channel_name.size() > kMaxChannelNameSize ||
+        result.error.size() > kMaxReverseErrorSize)
+        return false;
+
+    payload.clear();
+    payload.push_back(1);
+    payload.push_back(static_cast<uint8_t>(result.channel_name.size()));
+    payload.insert(payload.end(), result.channel_name.begin(), result.channel_name.end());
+    payload.push_back(result.success ? 1 : 0);
+    payload.push_back(static_cast<uint8_t>(result.error.size()));
+    payload.insert(payload.end(), result.error.begin(), result.error.end());
+    return true;
+}
+
+bool DecodeReverseBindResult(const uint8_t *data, size_t size, ReverseBindResult &result)
+{
+    if (data == nullptr || size < 4 || data[0] != 1)
+        return false;
+
+    size_t offset = 1;
+    const size_t channel_len = data[offset++];
+    if (channel_len == 0 || channel_len > kMaxChannelNameSize ||
+        offset + channel_len + 2 > size)
+        return false;
+    std::string channel(reinterpret_cast<const char*>(data + offset), channel_len);
+    offset += channel_len;
+    const bool success = data[offset++] != 0;
+    const size_t error_len = data[offset++];
+    if (error_len > kMaxReverseErrorSize || offset + error_len != size)
+        return false;
+
+    result.channel_name = channel;
+    result.success = success;
+    result.error.assign(reinterpret_cast<const char*>(data + offset), error_len);
+    return true;
+}
+
 bool EncodeClientBindConfig(const std::vector<ClientBindEndpoint> &endpoints,
                             std::vector<uint8_t> &payload)
 {

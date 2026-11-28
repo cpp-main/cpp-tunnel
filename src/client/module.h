@@ -14,6 +14,8 @@
 #include <tbox/network/udp_socket.h>
 
 #include "presence.h"
+#include "reverse_tcp_starter.h"
+#include "reverse_udp.h"
 #include "session.h"
 #include "udp_relay.h"
 
@@ -22,6 +24,7 @@ namespace client {
 
 struct ChannelConfig {
     std::string name;
+    std::string direction;   //!< forward / reverse
     std::string proto;
     std::string local_host;
     uint16_t local_port = 0;
@@ -44,7 +47,8 @@ struct ClientConfig {
 
 class Module : public tbox::main::Module,
                public Session::Parent,
-               public UdpRelaySession::Parent {
+               public UdpRelaySession::Parent,
+               public ReverseUdpSession::Parent {
   public:
     explicit Module(tbox::main::Context &ctx);
     virtual ~Module();
@@ -63,9 +67,8 @@ class Module : public tbox::main::Module,
     virtual void onSessionClosed(Session::Token token) override;
     virtual tbox::dns::Dns& dns() override { return dns_; }
     virtual const ClientConfig& config() const override { return config_; }
-    virtual void onUdpRelayClosed(size_t channel_index,
-                                  const std::string &peer_key,
-                                  UdpRelaySession *session) override;
+    virtual void onUdpRelayClosed(size_t channel_index, const std::string &peer_key, UdpRelaySession *session) override;
+    virtual void onReverseUdpClosed(uint32_t reverse_id, ReverseUdpSession *session) override;
 
   private:
     struct ChannelRuntime {
@@ -78,8 +81,9 @@ class Module : public tbox::main::Module,
     bool loadChannels(const tbox::Json &js);
     bool startAcceptors();
     void cleanupAcceptors();
-    void onUdpDatagram(size_t channel_index, const void *data, size_t size,
-                       const tbox::network::SockAddr &peer);
+    void onUdpDatagram(size_t channel_index, const void *data, size_t size, const tbox::network::SockAddr &peer);
+    void onReverseOpen(const std::string &channel_name, uint32_t reverse_id);
+    void removeReverseStarter(uint32_t reverse_id);
 
   private:
     std::vector<ChannelRuntime> runtimes_;
@@ -87,6 +91,9 @@ class Module : public tbox::main::Module,
     tbox::dns::Dns dns_;
     ClientConfig config_;
     Presence *presence_ = nullptr;
+    std::map<uint32_t, ReverseTcpStarter*> reverse_tcp_starters_;
+    std::map<uint32_t, Session::Token> reverse_tcp_tokens_;
+    std::map<uint32_t, ReverseUdpSession*> reverse_udp_sessions_;
     bool acceptor_started_ = false;
 };
 
