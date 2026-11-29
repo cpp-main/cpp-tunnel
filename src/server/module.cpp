@@ -694,10 +694,15 @@ void Module::closeReverseSession(uint32_t reverse_id)
     auto it = reverse_session_tokens_.find(reverse_id);
     if (it == reverse_session_tokens_.end())
         return;
-    Session *session = session_cabinet_.at(it->second);
+
+    // session->close() 会同步回调 onReverseSessionClosed() 删除同一条记录，
+    // 因此必须先摘下索引，避免回来后再 erase 已失效的迭代器。
+    const Session::Token token = it->second;
+    reverse_session_tokens_.erase(it);
+
+    Session *session = session_cabinet_.at(token);
     if (session != nullptr)
         session->close();
-    reverse_session_tokens_.erase(it);
 }
 
 void Module::onReverseSessionAttached(uint32_t reverse_id, Session::Token token)
