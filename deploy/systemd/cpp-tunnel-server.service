@@ -1,0 +1,18 @@
+[Unit]
+Description=cpp-tunnel server
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/local/etc
+ExecStart=/usr/local/bin/cpp-tunnel-server -c /usr/local/etc/cpp-tunnel-server.conf -s log.stdout.enable_color=false
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=131072
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

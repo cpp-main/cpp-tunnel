@@ -285,6 +285,37 @@ Windows:
 cpp-tunnel-client.exe -c client.conf
 ```
 
+### systemd (Linux)
+
+Client:
+
+```bash
+sudo install -m 0755 src/cpp-tunnel-client /usr/local/bin/cpp-tunnel-client
+sudo install -d /usr/local/etc
+sudo install -m 0600 config/client.conf /usr/local/etc/cpp-tunnel-client.conf   # edit server/key/channels first
+sudo install -m 0644 deploy/systemd/cpp-tunnel-client.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cpp-tunnel-client
+journalctl -u cpp-tunnel-client -f
+```
+
+Server:
+
+```bash
+sudo install -m 0755 src/cpp-tunnel-server /usr/local/bin/cpp-tunnel-server
+sudo install -d /usr/local/etc
+sudo install -m 0600 config/server.conf /usr/local/etc/cpp-tunnel-server.conf   # edit bind/clients/web_password first
+sudo install -m 0644 deploy/systemd/cpp-tunnel-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cpp-tunnel-server
+journalctl -u cpp-tunnel-server -f
+```
+
+Both units start after `network-online.target`. Enable a wait-online service on the host
+(`NetworkManager-wait-online` or `systemd-networkd-wait-online`), otherwise that target does not wait for the network.
+If a service binds ports below 1024 as a non-root user, add `User=` and `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+to its `[Service]` section.
+
 Configure `proxy_omega` (or any SOCKS5 proxy add-on) in the browser:
 
 - Type: SOCKS5

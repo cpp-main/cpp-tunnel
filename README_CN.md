@@ -328,6 +328,36 @@ Windows：
 cpp-tunnel-client.exe -c client.conf
 ```
 
+### systemd（Linux）
+
+客户端：
+
+```bash
+sudo install -m 0755 src/cpp-tunnel-client /usr/local/bin/cpp-tunnel-client
+sudo install -d /usr/local/etc
+sudo install -m 0600 config/client.conf /usr/local/etc/cpp-tunnel-client.conf   # 先改好 server/key/channels
+sudo install -m 0644 deploy/systemd/cpp-tunnel-client.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cpp-tunnel-client
+journalctl -u cpp-tunnel-client -f
+```
+
+服务端：
+
+```bash
+sudo install -m 0755 src/cpp-tunnel-server /usr/local/bin/cpp-tunnel-server
+sudo install -d /usr/local/etc
+sudo install -m 0600 config/server.conf /usr/local/etc/cpp-tunnel-server.conf   # 先改好 bind/clients/web_password
+sudo install -m 0644 deploy/systemd/cpp-tunnel-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cpp-tunnel-server
+journalctl -u cpp-tunnel-server -f
+```
+
+两个 unit 都会在 `network-online.target` 之后启动。宿主机需要启用 wait-online 服务
+（`NetworkManager-wait-online` 或 `systemd-networkd-wait-online`），否则该 target 不会真正等待网络。
+如果以非 root 用户绑定 1024 以下端口，请在对应的 `[Service]` 中加 `User=` 与 `AmbientCapabilities=CAP_NET_BIND_SERVICE`。
+
 浏览器安装 `proxy_omega`（或任意 SOCKS5 代理插件），配置为：
 
 - 类型：SOCKS5
