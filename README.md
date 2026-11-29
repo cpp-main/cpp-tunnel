@@ -158,6 +158,7 @@ For safety, bind `cpp-socks5` to loopback only, so it cannot be reached without 
 | `web_bind` | Web monitor endpoint (default `127.0.0.1:8080`); empty disables |
 | `web_username` | Web Basic Auth username (default `admin`) |
 | `web_password` | Web Basic Auth password; non-empty enables login, empty disables auth |
+| `blacklist_file` | JSON file used to persist the per-channel IP blacklist; empty keeps it in memory only. Relative paths resolve against the working directory (`/usr/local/etc` in the systemd unit) |
 | `timeout` | Handshake / connect timeout in seconds |
 | `dns` | Optional; used for legacy target or domain remote names |
 
@@ -249,7 +250,9 @@ The server serves a dashboard on `http://127.0.0.1:8080/` by default. If `web_pa
 - Reverse connection rows show the address/port of the user connecting to the server.
 - Groups sessions by `client_id`; the displayed client name comes from server `clients[].name`.
 - Inside each client, sessions are grouped by proxy type, then by channel. The channel header shows its remote target and TCP/UDP type.
-- Connection rows show only: peer address, state, up/down rates, up/down totals and duration.
+- Reverse channels support a per-channel IP blacklist. Each reverse connection row has a “Block” button; blocking also disconnects that IP's current sessions. Entries are listed inside the channel and in the “Blacklist” panel at the top of the page, where they can be removed.
+- Blacklist entries are keyed by `client_id` + channel and persist across restarts when `blacklist_file` is set. Forward channels are not covered because only the client can see the visitor IP.
+- Connection rows show only: peer address, state, up/down rates, up/down totals, duration, and an action button for reverse rows.
 - Sort connections by up/down/total rate, up/down/total bytes or duration, ascending or descending.
 - Click a client or channel row to collapse/expand it; state survives refreshes.
 - A persistent presence connection keeps an idle client visible as online.
@@ -332,6 +335,7 @@ Configure `proxy_omega` (or any SOCKS5 proxy add-on) in the browser:
 - Use loopback addresses for `channels[].local`.
 - The Web monitor has no auth; keep it on loopback or protect it with a reverse proxy.
 - The protocol has no forward secrecy: if the PSK leaks, recorded traffic may be decryptable. Add ephemeral ECDH if forward secrecy is required.
+- Blacklists are per client + channel and match exact IPs. Multiple users behind one NAT share an IP, so blocking one can block others.
 - There is no traffic padding; connection timing and approximate sizes remain observable.
 
 ## Tests

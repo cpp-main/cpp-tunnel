@@ -49,6 +49,19 @@ th{background:#f9fafb;color:#4b5563;font-weight:600;border-top:0}
 .muted{color:#9ca3af}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .est{color:#047857;font-weight:600}
+.blacklist-panel{background:#fff;border-radius:10px;box-shadow:0 1px 3px #0001;margin-bottom:12px;padding:0 16px}
+.blacklist-panel>summary{cursor:pointer;padding:12px 0;font-weight:600;list-style:none;user-select:none}
+.blacklist-panel>summary::-webkit-details-marker{display:none}
+.blacklist-panel>summary::before{content:'▸';color:#6b7280;margin-right:6px;display:inline-block;transition:transform .15s}
+.blacklist-panel[open]>summary::before{transform:rotate(90deg)}
+.bl-row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 0;border-top:1px solid #eef1f5;font-size:14px}
+.bl-client{font-weight:600}
+.bl-ip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.blacklist-inline{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:8px 12px;border-bottom:1px solid #eef1f5;background:#fff7f7;font-size:13px}
+button.mini{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:2px 8px;font:inherit;font-size:12px;color:#374151;cursor:pointer}
+button.mini:hover{background:#f3f4f6}
+button.mini.danger{border-color:#fca5a5;color:#b91c1c}
+button.mini.danger:hover{background:#fef2f2}
 .direction-group{margin:0 16px 14px}
 .direction-group>h3{font-size:14px;margin:0 0 9px;color:#374151;font-weight:600}
 .direction-group>h3 .meta{font-weight:400;font-size:12px;margin-left:8px}
@@ -79,6 +92,10 @@ th{background:#f9fafb;color:#4b5563;font-weight:600;border-top:0}
   </label>
   <button id="sortDir">降序</button>
 </div>
+<details class="blacklist-panel" id="blacklistPanel">
+  <summary>黑名单 <span class="meta" id="blacklistCount"></span></summary>
+  <div id="blacklistBody"><div class="muted" style="padding-bottom:12px">暂无被拉黑的 IP</div></div>
+</details>
 <div id="groups"><div class="muted">loading...</div></div>
 </main>
 <script>
@@ -89,6 +106,7 @@ const sortDirEl = document.getElementById('sortDir');
 let sortField = 'duration_seconds';
 let sortDesc = true;
 let lastRows = [];
+let lastBlacklist = [];
 
 function fmtBytes(n){
   if(n < 1024) return n + ' B';
@@ -101,12 +119,53 @@ function fmtDuration(s){
   if(h) return h+'h '+m+'m'; if(m) return m+'m '+r+'s'; return r+'s';
 }
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function blockButton(clientId, channel, ip){
+  if (!ip) return '';
+  return `<button class="mini danger" data-act="block" data-client="${esc(clientId)}" data-channel="${esc(channel)}" data-ip="${esc(ip)}">拉黑</button>`;
+}
+function unblockButton(clientId, channel, ip){
+  return `<button class="mini" data-act="unblock" data-client="${esc(clientId)}" data-channel="${esc(channel)}" data-ip="${esc(ip)}">解除</button>`;
+}
 
 groupsEl.addEventListener('toggle', e => {
   const details = e.target;
   if (details && details.tagName === 'DETAILS' && details.dataset.key)
     expanded[details.dataset.key] = details.open;
 }, true);
+
+document.addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const isBlock = btn.dataset.act === 'block';
+  const payload = {
+    action: isBlock ? 'add' : 'remove',
+    client_id: btn.dataset.client,
+    channel: btn.dataset.channel,
+    ip: btn.dataset.ip
+  };
+  if (isBlock && !confirm(`将 ${payload.ip} 加入通道「${payload.channel}」的黑名单，并断开其现有连接？`))
+    return;
+
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/blacklist', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok)
+      throw new Error(d.error || ('HTTP ' + r.status));
+    await refresh();
+  } catch (err) {
+    alert('操作失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 function sortValue(row, field){
   if (field === 'total_kb_s')
@@ -157,8 +216,49 @@ function ensureClient(clients, row){
   return g;
 }
 
+function blacklistLookup(){
+  const byClient = new Map();
+  for (const entry of lastBlacklist) {
+    let byChannel = byClient.get(entry.client_id);
+    if (!byChannel) {
+      byChannel = new Map();
+      byClient.set(entry.client_id, byChannel);
+    }
+    let ips = byChannel.get(entry.channel);
+    if (!ips) {
+      ips = new Set();
+      byChannel.set(entry.channel, ips);
+    }
+    ips.add(entry.ip);
+  }
+  return byClient;
+}
+
+function renderBlacklistPanel(){
+  const countEl = document.getElementById('blacklistCount');
+  const bodyEl = document.getElementById('blacklistBody');
+  const entries = lastBlacklist.slice().sort((a,b)=>
+      String(a.client_id||'').localeCompare(String(b.client_id||'')) ||
+      String(a.channel||'').localeCompare(String(b.channel||'')) ||
+      String(a.ip||'').localeCompare(String(b.ip||'')));
+
+  countEl.textContent = entries.length ? '(' + entries.length + ')' : '(0)';
+  if (!entries.length) {
+    bodyEl.innerHTML = '<div class="muted" style="padding-bottom:12px">暂无被拉黑的 IP</div>';
+    return;
+  }
+
+  bodyEl.innerHTML = entries.map(e => `<div class="bl-row">
+      <span class="bl-client">${esc(e.client_id)}</span>
+      <span class="meta">${esc(e.channel)}</span>
+      <span class="bl-ip">${esc(e.ip)}</span>
+      ${unblockButton(e.client_id, e.channel, e.ip)}
+    </div>`).join('');
+}
+
 function renderClients(rows){
   const clients = new Map();
+  const blLookup = blacklistLookup();
 
   // 先用 presence 行建立在线 client，保证没有业务连接时也能展示
   for (const row of rows) {
@@ -214,6 +314,12 @@ function renderClients(rows){
       for (const ch of Array.from(channelMap.values()).sort((a,b)=>a.name.localeCompare(b.name))) {
         const chKey = 'H:' + dir + ':' + g.id + ':' + ch.key;
         const chOpen = expanded[chKey] !== false;
+        const clientBl = blLookup.get(g.id);
+        const blIps = (dir === 'reverse' && clientBl && clientBl.get(ch.name))
+            ? Array.from(clientBl.get(ch.name)) : [];
+        const blHtml = blIps.length
+            ? `<div class="blacklist-inline"><span class="meta">黑名单：</span>${blIps.map(ip => `<span class="bl-ip">${esc(ip)}</span>${unblockButton(g.id, ch.name, ip)}`).join('')}</div>`
+            : '';
         const sessionRows = sortSessions(ch.sessions).map(x => `<tr>
           <td>${esc(x.source||'-')}</td>
           <td class="${x.state==='established'?'est':''}">${esc(x.state||'-')}</td>
@@ -222,6 +328,7 @@ function renderClients(rows){
           <td class="num">${fmtBytes(x.up_bytes||0)}</td>
           <td class="num">${fmtBytes(x.down_bytes||0)}</td>
           <td class="num">${fmtDuration(x.duration_seconds||0)}</td>
+          <td>${dir === 'reverse' ? blockButton(g.id, ch.name, x.source_ip) : ''}</td>
         </tr>`).join('');
 
         channelHtml.push(`<details class="channel" data-key="${esc(chKey)}" ${chOpen ? 'open' : ''}>
@@ -231,13 +338,14 @@ function renderClients(rows){
             <span class="meta">${esc(ch.remote)}</span>
             <span class="meta">${ch.sessions.length} 个连接</span>
           </summary>
+          ${blHtml}
           <table>
             <thead><tr>
               <th>客户端地址</th><th>状态</th>
               <th class="num">上行 KB/s</th><th class="num">下行 KB/s</th>
-              <th class="num">上行总量</th><th class="num">下行总量</th><th class="num">时长</th>
+              <th class="num">上行总量</th><th class="num">下行总量</th><th class="num">时长</th><th>操作</th>
             </tr></thead>
-            <tbody>${sessionRows || '<tr><td colspan="7" class="muted">暂无连接</td></tr>'}</tbody>
+            <tbody>${sessionRows || '<tr><td colspan="8" class="muted">暂无连接</td></tr>'}</tbody>
           </table>
         </details>`);
       }
@@ -276,6 +384,7 @@ function renderGroups(rows){
   }
 
   groupsEl.innerHTML = renderClients(rows);
+  renderBlacklistPanel();
   document.getElementById('online').textContent = onlineIds.size;
   document.getElementById('channels').textContent = channelCount;
 }
@@ -285,6 +394,7 @@ async function refresh(){
     const r = await fetch('/api/stats', {cache:'no-store'});
     const d = await r.json();
     const s = d.summary || {}, rows = d.sessions || [];
+    lastBlacklist = Array.isArray(d.blacklist) ? d.blacklist : [];
     document.getElementById('upspeed').textContent = (s.up_kb_s||0).toFixed(1)+' KB/s';
     document.getElementById('downspeed').textContent = (s.down_kb_s||0).toFixed(1)+' KB/s';
     document.getElementById('uptotal').textContent = fmtBytes(s.up_bytes||0);

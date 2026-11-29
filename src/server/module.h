@@ -2,7 +2,9 @@
 #define CPP_TUNNEL_SERVER_MODULE_H
 
 #include <map>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tbox/base/cabinet.hpp>
@@ -48,6 +50,7 @@ struct ServerConfig {
     std::string web_bind = "127.0.0.1:8080";     //!< Web 监控绑定，空表示关闭
     std::string web_username = "admin";
     std::string web_password;                    //!< 空表示不启用登录
+    std::string blacklist_file;                  //!< 黑名单持久化文件，空表示仅内存
     int timeout_seconds = 10;
 
     const std::string* FindClientKey(const std::string &client_id) const;
@@ -93,6 +96,19 @@ class Module : public tbox::main::Module,
     void onHttpRequest(tbox::http::server::ContextSptr ctx);
     std::string buildStatsJson();
 
+    bool loadBlacklist();
+    bool saveBlacklist() const;
+    bool isBlacklisted(const std::string &client_id, const std::string &channel,
+                       const std::string &ip) const;
+    bool addBlacklist(const std::string &client_id, const std::string &channel,
+                      const std::string &ip);
+    bool removeBlacklist(const std::string &client_id, const std::string &channel,
+                         const std::string &ip);
+    void closeSessionsForBlacklist(const std::string &client_id,
+                                   const std::string &channel,
+                                   const std::string &ip);
+    void handleBlacklistRequest(const tbox::http::server::ContextSptr &ctx);
+
   private:
     tbox::network::TcpRawAcceptor *tcp_acceptor_;
     tbox::cabinet::Cabinet<Session> session_cabinet_;
@@ -102,6 +118,8 @@ class Module : public tbox::main::Module,
     tbox::event::TimerEvent *metrics_timer_ = nullptr;
     ReverseManager *reverse_manager_ = nullptr;
     std::map<uint32_t, Session::Token> reverse_session_tokens_;
+    //! (client_id, channel) -> 被拒绝的访客 IP 集合
+    std::map<std::pair<std::string, std::string>, std::set<std::string>> blacklists_;
     std::string web_auth_value_;   //!< "Basic base64(username:password)"，空表示不鉴权
     uint64_t cumulative_up_bytes_ = 0;
     uint64_t cumulative_down_bytes_ = 0;

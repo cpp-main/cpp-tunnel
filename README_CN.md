@@ -174,6 +174,7 @@ cmake --build build-win --config Release
 | `web_bind` | Web 监控监听地址，默认 `127.0.0.1:8080`；空字符串关闭 |
 | `web_username` | Web Basic Auth 用户名，默认 `admin` |
 | `web_password` | Web Basic Auth 密码；非空时启用登录，空表示不鉴权 |
+| `blacklist_file` | 每通道 IP 黑名单的 JSON 持久化文件；为空时仅保存在内存。相对路径以工作目录为基准（systemd unit 为 `/usr/local/etc`） |
 | `timeout` | 握手 / 建连超时秒数，默认 10 |
 | `dns` | 可选。server 解析旧版 target 或域名 remote 时使用 |
 
@@ -283,7 +284,9 @@ http://127.0.0.1:8080/
 - 反向连接行显示用户连接 server 时的地址与端口；
 - 展示按 `client_id` 分组的可折叠列表，client 名称来自 server `clients[].name`；
 - client 组内先按代理类型，再按通道分组，通道标题显示通道名、远端目标与 TCP/UDP 类型；
-- 通道下的连接行只显示：客户端地址、状态、上下行速率、上下行总量、时长；
+- 反向通道支持按通道的 IP 黑名单：反向连接行提供“拉黑”按钮，拉黑会同时断开该 IP 的现有连接；通道内和页面顶部的“黑名单”面板都可查看并解除；
+- 黑名单按 `client_id` + 通道名保存，配置 `blacklist_file` 后跨重启保留；正向通道不生效，因为服务器看不到访客真实 IP（只有 client 能看到）；
+- 通道下的连接行只显示：客户端地址、状态、上下行速率、上下行总量、时长，以及反向连接行的操作按钮；
 - 支持按上行/下行/总速率、上行/下行/总流量、时长排序，并可切换升序/降序；
 - 点击 client 或通道标题可收起/展开，刷新时保留状态；
 - client 无业务流量时，presence 连接仍会让该 client 显示为在线；
@@ -374,6 +377,7 @@ journalctl -u cpp-tunnel-server -f
 - Web 监控默认只监听 `127.0.0.1`；`web_password` 非空时启用 Basic Auth，远程查看仍建议使用 SSH 隧道/反向代理。
 - `client_id` 是明文标识，会出现在握手中；不要用密码或敏感信息作为 ID。
 - 本协议没有前向保密：PSK 泄漏后，历史密文可能被解密。对前向保密有要求时，需要在此基础上加入临时 ECDH。
+- 黑名单按 client + 通道、按精确 IP 生效；同一 NAT 后的多个用户共享 IP，拉黑其中一个可能影响其他用户。
 - 本协议没有流量填充，不能隐藏连接时间、方向和大致流量大小。
 
 ## 测试

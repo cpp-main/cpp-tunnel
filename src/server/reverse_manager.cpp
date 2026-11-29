@@ -14,14 +14,23 @@ using namespace tbox;
 namespace {
 constexpr size_t kMaxInitialData = 1024 * 1024;
 constexpr int kPendingTimeoutSeconds = 10;
+
+std::string PeerIp(const network::SockAddr &addr)
+{
+    network::IPAddress ip;
+    uint16_t port = 0;
+    return addr.get(ip, port) ? ip.toString() : std::string();
+}
 }
 
 ReverseManager::ReverseManager(event::Loop *loop,
                                OpenCallback open_cb,
-                               CloseSessionCallback close_session_cb)
+                               CloseSessionCallback close_session_cb,
+                               IsBlockedCallback is_blocked_cb)
   : loop_(loop)
   , open_cb_(std::move(open_cb))
   , close_session_cb_(std::move(close_session_cb))
+  , is_blocked_cb_(std::move(is_blocked_cb))
 {
 }
 
@@ -219,6 +228,17 @@ void ReverseManager::Unregister(Token presence_token)
 
 void ReverseManager::onTcpUser(Binding *binding, network::TcpConnection *user_conn)
 {
+    const std::string peer_ip = PeerIp(user_conn->peerAddr());
+    if (is_blocked_cb_ && !peer_ip.empty() &&
+        is_blocked_cb_(binding->client_id, binding->channel, peer_ip)) {
+        LogNotice("reverse tcp blocked: client=%s, channel=%s, ip=%s",
+                  binding->client_id.c_str(), binding->channel.c_str(),
+                  peer_ip.c_str());
+        user_conn->disconnect();
+        loop_->runNext([user_conn] { delete user_conn; });
+        return;
+    }
+
     if (pending_.size() >= 256) {
         user_conn->disconnect();
         loop_->runNext([user_conn] { delete user_conn; });
@@ -285,6 +305,15 @@ void ReverseManager::onTcpUser(Binding *binding, network::TcpConnection *user_co
 void ReverseManager::onUdpUser(Binding *binding, const void *data, size_t size,
                                const network::SockAddr &from)
 {
+    const std::string peer_ip = PeerIp(from);
+    if (is_blocked_cb_ && !peer_ip.empty() &&
+        is_blocked_cb_(binding->client_id, binding->channel, peer_ip)) {
+        LogNotice("reverse udp blocked: client=%s, channel=%s, ip=%s",
+                  binding->client_id.c_str(), binding->channel.c_str(),
+                  peer_ip.c_str());
+        return;
+    }
+
     const std::string source_key = from.toString();
     auto active_it = binding->active_udp_sources.find(source_key);
     if (active_it != binding->active_udp_sources.end()) {

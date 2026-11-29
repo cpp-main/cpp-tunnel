@@ -12,6 +12,7 @@
 #include <tbox/network/ip_address.h>
 #include <tbox/network/sockaddr.h>
 #include <tbox/network/tcp_connection.h>
+#include <tbox/util/fs.h>
 #include <tbox/util/json.h>
 
 #include "../common/config_util.h"
@@ -182,7 +183,9 @@ Module::Module(tbox::main::Context &ctx)
     reverse_manager_ = new ReverseManager(
         ctx.loop(),
         std::bind(&Module::sendReverseOpen, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3),
-        std::bind(&Module::closeReverseSession, this, std::placeholders::_1));
+        std::bind(&Module::closeReverseSession, this, std::placeholders::_1),
+        std::bind(&Module::isBlacklisted, this, std::placeholders::_1,
+                  std::placeholders::_2, std::placeholders::_3));
 }
 
 Module::~Module()
@@ -204,6 +207,7 @@ void Module::onFillDefaultConfig(tbox::Json &js) const
     js["web_bind"] = "127.0.0.1:8080";
     js["web_username"] = "admin";
     js["web_password"] = "";
+    js["blacklist_file"] = "";
     js["timeout"] = 10;
 
     tbox::Json &js_dns = js["dns"];
@@ -408,7 +412,9 @@ bool Module::onInit(const tbox::Json &js)
     config_.web_bind = TrimWhitespace(config_.web_bind);
     tbox::util::json::GetField(js, "web_username", config_.web_username);
     tbox::util::json::GetField(js, "web_password", config_.web_password);
+    tbox::util::json::GetField(js, "blacklist_file", config_.blacklist_file);
     config_.web_username = TrimWhitespace(config_.web_username);
+    config_.blacklist_file = TrimWhitespace(config_.blacklist_file);
     if (config_.web_username.empty())
         config_.web_username = "admin";
 
@@ -446,6 +452,11 @@ bool Module::onInit(const tbox::Json &js)
 
     for (const auto &client : config_.clients)
         LogInfo("authorized client: %s (%s)", client.name.c_str(), client.id.c_str());
+
+    LogInfo("blacklist file: %s",
+            config_.blacklist_file.empty() ? "disabled (memory only)"
+                                           : config_.blacklist_file.c_str());
+    loadBlacklist();
 
     if (!tcp_acceptor_->initialize(
             tbox::network::SockAddr::FromString(config_.bind), config_.backlog)) {
@@ -490,7 +501,7 @@ bool Module::initWeb()
         [this](tbox::http::server::ContextSptr ctx,
                const tbox::http::server::NextFunc &next) {
             const auto &path = ctx->req().url.path;
-            if (path == "/" || path == "/api/stats") {
+            if (path == "/" || path == "/api/stats" || path == "/api/blacklist") {
                 onHttpRequest(ctx);
                 return;
             }
@@ -521,6 +532,11 @@ void Module::onHttpRequest(tbox::http::server::ContextSptr ctx)
     }
 
     const auto &path = ctx->req().url.path;
+
+    if (path == "/api/blacklist") {
+        handleBlacklistRequest(ctx);
+        return;
+    }
 
     if (path == "/api/stats") {
         ctx->res().status_code = tbox::http::StatusCode::k200_OK;
@@ -575,6 +591,7 @@ std::string Module::buildStatsJson()
             row["peer"] = stats.peer;
             row["client_ip"] = stats.client_ip;
             row["source"] = stats.source;
+            row["source_ip"] = stats.source_ip;
             row["remote"] = stats.remote;
             row["proto"] = stats.proto;
             row["direction"] = stats.direction;
@@ -596,9 +613,256 @@ std::string Module::buildStatsJson()
     summary["up_kb_s"] = up_kb_s;
     summary["down_kb_s"] = down_kb_s;
 
+    tbox::Json blacklist = tbox::Json::array();
+    for (const auto &item : blacklists_) {
+        for (const auto &ip : item.second) {
+            tbox::Json entry;
+            entry["client_id"] = item.first.first;
+            entry["channel"] = item.first.second;
+            entry["ip"] = ip;
+            blacklist.push_back(entry);
+        }
+    }
+
     root["summary"] = summary;
     root["sessions"] = sessions;
+    root["blacklist"] = blacklist;
     return root.dump(2);
+}
+
+bool Module::loadBlacklist()
+{
+    blacklists_.clear();
+
+    if (config_.blacklist_file.empty())
+        return true;
+
+    if (!tbox::util::fs::IsFileExist(config_.blacklist_file)) {
+        LogInfo("blacklist file not found, starting empty: %s",
+                config_.blacklist_file.c_str());
+        return true;
+    }
+
+    tbox::Json js;
+    if (!tbox::util::json::Load(config_.blacklist_file, js) || !js.is_object()) {
+        LogWarn("invalid blacklist file: %s", config_.blacklist_file.c_str());
+        return false;
+    }
+
+    const auto entries_it = js.find("entries");
+    if (entries_it == js.end() || !entries_it->is_array()) {
+        LogWarn("invalid blacklist file: %s", config_.blacklist_file.c_str());
+        return false;
+    }
+
+    size_t count = 0;
+    for (const auto &item : *entries_it) {
+        std::string client_id;
+        std::string channel;
+        std::string ip;
+        if (!tbox::util::json::GetField(item, "client_id", client_id) ||
+            !tbox::util::json::GetField(item, "channel", channel) ||
+            !tbox::util::json::GetField(item, "ip", ip))
+            continue;
+
+        tbox::network::IPAddress addr;
+        if (client_id.empty() || channel.empty() ||
+            !tbox::network::IPAddress::FromString(ip, addr))
+            continue;
+
+        blacklists_[std::make_pair(client_id, channel)].insert(addr.toString());
+        ++count;
+    }
+
+    LogInfo("loaded %u blacklist entries from %s",
+            static_cast<unsigned int>(count), config_.blacklist_file.c_str());
+    return true;
+}
+
+bool Module::saveBlacklist() const
+{
+    if (config_.blacklist_file.empty())
+        return true;
+
+    tbox::Json root;
+    root["version"] = 1;
+    tbox::Json entries = tbox::Json::array();
+    for (const auto &item : blacklists_) {
+        for (const auto &ip : item.second) {
+            tbox::Json entry;
+            entry["client_id"] = item.first.first;
+            entry["channel"] = item.first.second;
+            entry["ip"] = ip;
+            entries.push_back(entry);
+        }
+    }
+    root["entries"] = entries;
+
+    const std::string text = root.dump(2) + "\n";
+    const std::string tmp_path = config_.blacklist_file + ".tmp";
+    if (!tbox::util::fs::WriteStringToTextFile(tmp_path, text, true)) {
+        LogErr("write blacklist temp file fail: %s", tmp_path.c_str());
+        return false;
+    }
+    if (!tbox::util::fs::Rename(tmp_path, config_.blacklist_file)) {
+        LogErr("rename blacklist file fail: %s", config_.blacklist_file.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool Module::isBlacklisted(const std::string &client_id,
+                           const std::string &channel,
+                           const std::string &ip) const
+{
+    const auto it = blacklists_.find(std::make_pair(client_id, channel));
+    return it != blacklists_.end() && it->second.count(ip) > 0;
+}
+
+bool Module::addBlacklist(const std::string &client_id,
+                          const std::string &channel,
+                          const std::string &ip)
+{
+    tbox::network::IPAddress addr;
+    if (!tbox::network::IPAddress::FromString(ip, addr))
+        return false;
+
+    const std::string canonical_ip = addr.toString();
+    auto &ips = blacklists_[std::make_pair(client_id, channel)];
+    if (!ips.insert(canonical_ip).second)
+        return true;
+
+    saveBlacklist();
+    LogNotice("blacklist add: client=%s, channel=%s, ip=%s",
+              client_id.c_str(), channel.c_str(), canonical_ip.c_str());
+    closeSessionsForBlacklist(client_id, channel, canonical_ip);
+    return true;
+}
+
+bool Module::removeBlacklist(const std::string &client_id,
+                             const std::string &channel,
+                             const std::string &ip)
+{
+    tbox::network::IPAddress addr;
+    if (!tbox::network::IPAddress::FromString(ip, addr))
+        return false;
+
+    const std::string canonical_ip = addr.toString();
+    const auto it = blacklists_.find(std::make_pair(client_id, channel));
+    if (it == blacklists_.end() || it->second.erase(canonical_ip) == 0)
+        return true;
+
+    if (it->second.empty())
+        blacklists_.erase(it);
+
+    saveBlacklist();
+    LogNotice("blacklist remove: client=%s, channel=%s, ip=%s",
+              client_id.c_str(), channel.c_str(), canonical_ip.c_str());
+    return true;
+}
+
+void Module::closeSessionsForBlacklist(const std::string &client_id,
+                                       const std::string &channel,
+                                       const std::string &ip)
+{
+    std::vector<Session*> matched;
+    session_cabinet_.foreach(
+        [&](Session *session) {
+            if (session == nullptr || session->IsPresence() ||
+                session->IsControlSession())
+                return;
+
+            SessionStats stats;
+            session->FillStats(stats);
+            if (stats.direction == "reverse" && stats.client_id == client_id &&
+                stats.channel == channel && stats.source_ip == ip)
+                matched.push_back(session);
+        });
+
+    for (auto *session : matched)
+        session->close();
+
+    if (!matched.empty())
+        LogNotice("blacklist closed %u session(s): client=%s, channel=%s, ip=%s",
+                  static_cast<unsigned int>(matched.size()),
+                  client_id.c_str(), channel.c_str(), ip.c_str());
+}
+
+void Module::handleBlacklistRequest(const tbox::http::server::ContextSptr &ctx)
+{
+    auto &res = ctx->res();
+    res.headers["Content-Type"] = "application/json; charset=utf-8";
+    res.headers["Cache-Control"] = "no-store";
+
+    auto reply_error = [&](tbox::http::StatusCode code, const std::string &error) {
+        tbox::Json js;
+        js["ok"] = false;
+        js["error"] = error;
+        res.status_code = code;
+        res.body = js.dump() + "\n";
+    };
+
+    if (ctx->req().method != tbox::http::Method::kPost) {
+        res.headers["Allow"] = "POST";
+        reply_error(tbox::http::StatusCode::k405_MethodNotAllowed,
+                    "method not allowed");
+        return;
+    }
+
+    const auto &headers = ctx->req().headers;
+    const auto content_type = tbox::http::FindHeader(headers, "Content-Type");
+    if (content_type == headers.end() ||
+        content_type->second.compare(0, 16, "application/json") != 0) {
+        reply_error(tbox::http::StatusCode::k415_UnsupportedMediaType,
+                    "content type must be application/json");
+        return;
+    }
+
+    tbox::Json js;
+    if (!tbox::util::json::Parse(ctx->req().body, js) || !js.is_object()) {
+        reply_error(tbox::http::StatusCode::k400_BadRequest, "invalid json body");
+        return;
+    }
+
+    std::string action;
+    std::string client_id;
+    std::string channel;
+    std::string ip;
+    if (!tbox::util::json::GetField(js, "action", action) ||
+        !tbox::util::json::GetField(js, "client_id", client_id) ||
+        !tbox::util::json::GetField(js, "channel", channel) ||
+        !tbox::util::json::GetField(js, "ip", ip) ||
+        client_id.empty() || channel.empty() || ip.empty()) {
+        reply_error(tbox::http::StatusCode::k400_BadRequest, "missing fields");
+        return;
+    }
+
+    tbox::network::IPAddress addr;
+    if (!tbox::network::IPAddress::FromString(ip, addr)) {
+        reply_error(tbox::http::StatusCode::k400_BadRequest, "invalid ip");
+        return;
+    }
+    ip = addr.toString();
+
+    bool ok = false;
+    if (action == "add") {
+        ok = addBlacklist(client_id, channel, ip);
+    } else if (action == "remove") {
+        ok = removeBlacklist(client_id, channel, ip);
+    } else {
+        reply_error(tbox::http::StatusCode::k400_BadRequest, "invalid action");
+        return;
+    }
+
+    if (!ok) {
+        reply_error(tbox::http::StatusCode::k400_BadRequest, "invalid ip");
+        return;
+    }
+
+    tbox::Json out;
+    out["ok"] = true;
+    res.status_code = tbox::http::StatusCode::k200_OK;
+    res.body = out.dump() + "\n";
 }
 
 void Module::startMetrics()

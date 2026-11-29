@@ -24,11 +24,14 @@ class ReverseManager {
     using Token = tbox::cabinet::Token;
     using OpenCallback = std::function<void(Token, uint32_t, const std::string&)>;
     using CloseSessionCallback = std::function<void(uint32_t)>;
+    using IsBlockedCallback = std::function<bool(const std::string&, const std::string&,
+                                                 const std::string&)>;
     using UdpSink = std::function<void(const void*, size_t)>;
 
     ReverseManager(tbox::event::Loop *loop,
                    OpenCallback open_cb,
-                   CloseSessionCallback close_session_cb);
+                   CloseSessionCallback close_session_cb,
+                   IsBlockedCallback is_blocked_cb);
     ~ReverseManager();
 
     bool Register(Token presence_token,
@@ -116,6 +119,7 @@ class ReverseManager {
     tbox::event::Loop *loop_;
     OpenCallback open_cb_;
     CloseSessionCallback close_session_cb_;
+    IsBlockedCallback is_blocked_cb_;
     uint32_t next_reverse_id_ = 1;
 
     std::map<Token, std::vector<Binding*>> token_bindings_;

@@ -30,6 +30,7 @@ struct SessionStats {
     std::string peer;
     std::string client_ip;
     std::string source;
+    std::string source_ip;
     std::string remote;
     std::string proto;
     std::string direction;
@@ -160,6 +161,7 @@ class Session {
 
     std::string channel_name_;
     std::string source_addr_;
+    std::string source_ip_;
     std::string remote_target_;
     bool reverse_ = false;
     uint32_t reverse_id_ = 0;

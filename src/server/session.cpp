@@ -573,6 +573,10 @@ bool Session::handleReverseConnect(const ConnectRequest &request)
         reverse_ = true;
         remote_target_ = bind_text;
         source_addr_ = user_addr.toString();
+        network::IPAddress visitor_ip;
+        uint16_t visitor_port = 0;
+        source_ip_ = user_addr.get(visitor_ip, visitor_port)
+                         ? visitor_ip.toString() : std::string();
         udp_socket_ = udp_socket;
         udp_socket_owned_ = false;
         reverse_udp_socket_ = udp_socket;
@@ -617,6 +621,10 @@ bool Session::handleReverseConnect(const ConnectRequest &request)
     target_conn_->setReceiveCallback(std::bind(&Session::onTargetReceived, this, _1), 0);
     remote_target_ = bind_text;
     source_addr_ = user_conn->peerAddr().toString();
+    network::IPAddress visitor_ip;
+    uint16_t visitor_port = 0;
+    source_ip_ = user_conn->peerAddr().get(visitor_ip, visitor_port)
+                     ? visitor_ip.toString() : std::string();
     state_ = State::kEstablished;
     timeout_timer_->disable();
     parent_.onReverseSessionAttached(reverse_id_, token_);
@@ -888,6 +896,7 @@ void Session::FillStats(SessionStats &stats) const
             stats.client_ip = ip.toString();
     }
     stats.source = presence_ ? "-" : (source_addr_.empty() ? "-" : source_addr_);
+    stats.source_ip = source_ip_;
     stats.remote = presence_ ? "-"
                              : (remote_target_.empty() ? "-" : remote_target_);
     stats.proto = presence_ ? "-" : proto_;
